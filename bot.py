@@ -1,4 +1,5 @@
 import asyncio
+import html
 import logging
 import os
 import random
@@ -6,7 +7,6 @@ import re
 import time
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
-from html import escape
 
 import httpx
 from aiogram import Bot, Dispatcher, F
@@ -14,314 +14,1014 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatMemberStatus, ChatType, ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, CommandObject
-from aiogram.types import Message, ChatPermissions
+from aiogram.types import (
+    Message, CallbackQuery, ChatPermissions, InlineKeyboardMarkup,
+    InlineKeyboardButton,
+)
 from dotenv import load_dotenv
 
 load_dotenv()
-logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO"),
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
 log = logging.getLogger("bobchat")
 
-TOKEN = os.getenv("BOT_TOKEN", "").strip()
-AI_KEY = os.getenv("GROQ_API_KEY", "").strip()
-AI_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
-AI_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
+GROQ_BASE_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/")
 OWNER_IDS = {int(x) for x in os.getenv("OWNER_IDS", "").split(",") if x.strip().lstrip("-").isdigit()}
 WARN_LIMIT = max(2, int(os.getenv("WARN_LIMIT", "3")))
 FLOOD_LIMIT = max(3, int(os.getenv("FLOOD_LIMIT", "6")))
-FLOOD_SECONDS = max(2, int(os.getenv("FLOOD_SECONDS", "8")))
-MUTE_MINUTES = max(1, int(os.getenv("MUTE_MINUTES", "10")))
+FLOOD_WINDOW = max(3, int(os.getenv("FLOOD_WINDOW", "8")))
+FLOOD_MUTE_MINUTES = max(1, int(os.getenv("FLOOD_MUTE_MINUTES", "1")))
 AI_COOLDOWN = max(0, int(os.getenv("AI_COOLDOWN", "8")))
-if not TOKEN:
-    raise RuntimeError("Укажи BOT_TOKEN в переменных окружения")
+MAX_AI_CHARS = 3500
 
-bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+if not BOT_TOKEN:
+    raise RuntimeError("Не задан BOT_TOKEN в переменных окружения")
+
+bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
+
+# Вся изменяемая игровая/служебная статистика хранится в RAM.
+# После перезапуска процесса она сбрасывается. Никакой БД или файлового хранилища нет.
 warns = defaultdict(list)
-flood = defaultdict(deque)
-last_text = {}
-ai_used = defaultdict(float)
-settings = defaultdict(lambda: {"antispam": True, "welcome": True, "ai": True})
-scores = defaultdict(int)
-quiz = {}
+flood_events = defaultdict(deque)
+last_messages = {}
+ai_last_call = defaultdict(float)
+chat_settings = defaultdict(lambda: {"antispam": True, "welcome": True, "ai": True})
+user_stats = defaultdict(lambda: {"xp": 0, "messages": 0, "wins": 0})
+quiz_games = {}
+guess_games = {}
+hangman_games = {}
+ttt_games = {}
+wordchain_games = {}
+rps_games = {}
+duel_games = {}
+chat_started = time.monotonic()
 
-def safe(s):
-    return escape(str(s or ""))
+FACTS = [
+    "У осьминога три сердца, а кровь голубая.",
+    "Банан с точки зрения ботаники — ягода.",
+    "У акул скелет состоит из хряща, а не костей.",
+    "У вомбата кубические экскременты.",
+    "У коал отпечатки пальцев очень похожи на человеческие.",
+    "Мёд при правильном хранении может оставаться пригодным очень долго.",
+    "У улиток тысячи крошечных зубов.",
+    "Сердце синего кита размером примерно с небольшую машину.",
+    "На Венере сутки длиннее года.",
+    "Фламинго розовеют благодаря пигментам из пищи.",
+]
+ANIMALS = [
+    ("🦊 Лиса", "хитрый стратег и мастер красивых выходов."),
+    ("🦦 Выдра", "душа компании, которая умеет радоваться мелочам."),
+    ("🦉 Сова", "ночной мыслитель с неожиданно мудрыми идеями."),
+    ("🐼 Панда", "спокойный человек, который умеет беречь энергию."),
+    ("🐈 Кот", "независимая легенда с собственными правилами."),
+    ("🐬 Дельфин", "общительный оптимист с быстрым умом."),
+    ("🐺 Волк", "верный своей команде и самостоятельный."),
+    ("🦝 Енот", "любопытный исследователь и профессионал хаоса."),
+]
+TRUTHS = [
+    "Какой самый нелепый поступок ты совершал?",
+    "Какую песню ты знаешь наизусть, но стесняешься признаться?",
+    "Какой у тебя самый странный талант?",
+    "Что ты однажды понял слишком поздно?",
+    "Какое первое впечатление о ком-то оказалось ошибочным?",
+    "Какую суперспособность ты бы выбрал на один день?",
+    "Какой самый смешной повод заставлял тебя опоздать?",
+]
+DARES = [
+    "Напиши следующее сообщение только эмодзи.",
+    "Скажи кому-нибудь в чате искренний комплимент.",
+    "Придумай себе титул из пяти слов.",
+    "Опиши сегодняшний день как название фильма.",
+    "Следующие две минуты отвечай рифмами.",
+    "Придумай новое смешное название этому чату.",
+    "Отправь голосовое с фразой «я серьёзный огурец» (если хочется).",
+]
+EIGHTBALL = [
+    "Определённо да. ✨", "Скорее да.", "Шансы высоки!", "Вселенная одобряет.",
+    "Пока неясно, спроси позже.", "Звёзды молчат.", "Скорее нет.",
+    "Даже не сомневайся.", "Ответ скрыт в холодильнике.", "Сегодня лучше не рисковать.",
+]
+COMPLIMENTS = [
+    "У тебя талант делать чат чуточку веселее.",
+    "С тобой даже обычный день звучит интереснее.",
+    "Твоя энергия — редкий лимитированный выпуск.",
+    "Ты явно прокачал навык быть классным человеком.",
+    "У тебя отличный вкус. Этот чат тому доказательство.",
+]
+ROASTS = [
+    "Ты не тормозишь — ты даёшь другим фору.",
+    "Твой Wi-Fi ловит мысли, но пока только соседские.",
+    "У тебя столько вкладок в голове, что браузер просит закрыть лишнее.",
+    "Ты настолько уникален, что даже автозамена сдаётся.",
+    "Твой план был идеален. Жаль, что реальность не читала сценарий.",
+]
+QUIZZES = [
+    ("Сколько будет 12 × 8?", ["96", "86", "108"], 0),
+    ("Какая планета известна как Красная?", ["Венера", "Марс", "Меркурий"], 1),
+    ("Сколько сторон у восьмиугольника?", ["6", "7", "8"], 2),
+    ("Какой океан самый большой?", ["Тихий", "Атлантический", "Индийский"], 0),
+    ("Сколько минут в двух часах?", ["100", "120", "140"], 1),
+    ("Как называется столица Канады?", ["Торонто", "Ванкувер", "Оттава"], 2),
+    ("Какое животное является самым крупным на Земле?", ["Африканский слон", "Синий кит", "Жираф"], 1),
+    ("Сколько будет квадратный корень из 144?", ["12", "14", "16"], 0),
+    ("Какой газ растения поглощают при фотосинтезе?", ["Кислород", "Азот", "Углекислый газ"], 2),
+]
+WORDS = [
+    "абрикос", "библиотека", "велосипед", "галактика", "дельфин",
+    "ежевика", "жираф", "зеркало", "изумруд", "карандаш",
+    "лампочка", "мандарин", "ноутбук", "облако", "пингвин",
+    "ромашка", "самолёт", "телефон", "улыбка", "фантазия",
+]
+HANGMAN_WORDS = [
+    "телеграм", "космонавт", "ананас", "пельмени", "планета",
+    "попкорн", "светофор", "черепаха", "компьютер", "шоколад",
+]
+HANGMAN_PICS = [
+    "  ____\n |    |\n      |\n      |\n      |\n=========",
+    "  ____\n |    |\n O    |\n      |\n      |\n=========",
+    "  ____\n |    |\n O    |\n |    |\n      |\n=========",
+    "  ____\n |    |\n O    |\n/|    |\n      |\n=========",
+    "  ____\n |    |\n O    |\n/|\\   |\n      |\n=========",
+    "  ____\n |    |\n O    |\n/|\\   |\n/     |\n=========",
+    "  ____\n |    |\n O    |\n/|\\   |\n/ \\   |\n=========",
+]
+RPS_EMOJI = {"камень": "🪨", "ножницы": "✂️", "бумага": "📄"}
+RPS_BEATS = {"камень": "ножницы", "ножницы": "бумага", "бумага": "камень"}
 
-def who(user):
-    name = " ".join(x for x in (user.first_name, user.last_name) if x) or "Участник"
-    return f'<a href="tg://user?id={user.id}">{safe(name)}</a>'
 
-async def admin(message, uid=None):
-    uid = uid or (message.from_user.id if message.from_user else 0)
+def esc(value):
+    return html.escape(str(value or ""))
+
+
+def display_name(user):
+    return " ".join(x for x in (user.first_name, user.last_name) if x) or "Участник"
+
+
+def mention(user):
+    return f'<a href="tg://user?id={user.id}">{esc(display_name(user))}</a>'
+
+
+def add_xp(user_id, amount=1):
+    user_stats[user_id]["xp"] += amount
+    user_stats[user_id]["messages"] += 1
+
+
+async def is_admin(message, user_id=None):
+    uid = user_id or (message.from_user.id if message.from_user else 0)
     if uid in OWNER_IDS:
         return True
     try:
-        m = await bot.get_chat_member(message.chat.id, uid)
-        return m.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR)
+        member = await bot.get_chat_member(message.chat.id, uid)
+        return member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR)
     except (TelegramBadRequest, TelegramForbiddenError):
         return False
 
-async def admin_only(message):
-    if not await admin(message):
-        await message.reply("⛔ Команда доступна только администраторам.")
+
+async def require_admin(message):
+    if not await is_admin(message):
+        await message.reply("⛔ Эта команда доступна только администраторам.")
         return False
     return True
 
-async def target(message, command):
+
+async def resolve_target(message, args=""):
     if message.reply_to_message and message.reply_to_message.from_user:
-        return message.reply_to_message.from_user.id, (command.args or "").strip()
-    parts = (command.args or "").split(maxsplit=1)
-    if parts and parts[0].isdigit():
+        return message.reply_to_message.from_user.id, (args or "").strip()
+    parts = (args or "").split(maxsplit=1)
+    if parts and re.fullmatch(r"-?\d+", parts[0]):
         return int(parts[0]), parts[1] if len(parts) > 1 else ""
     await message.reply("Ответь на сообщение участника или укажи его числовой ID.")
     return None, ""
 
-def duration(raw):
-    m = re.match(r"^(\d+)([smhd])?$", raw.strip().lower())
-    if not m:
-        return MUTE_MINUTES * 60, raw
-    return min(max(int(m.group(1)) * {"s":1,"m":60,"h":3600,"d":86400}[m.group(2) or "m"], 30), 366*86400), ""
 
-async def ask_ai(prompt, name):
-    if not AI_KEY:
-        return "ИИ пока не настроен: добавь ключ в переменные окружения."
-    payload = {"model": AI_MODEL, "messages": [
-        {"role":"system","content":"Ты BobChat — дружелюбный помощник группового чата. Отвечай по-русски, кратко и естественно. Не выдумывай факты."},
-        {"role":"user","content":f"Сообщение от {name}: {prompt[:4000]}"}],
-        "temperature":0.8,"max_tokens":700}
+def parse_duration(raw):
+    match = re.match(r"^(\\d+)([smhd])?$", (raw or "").strip().lower())
+    if not match:
+        return 600, (raw or "").strip()
+    amount = int(match.group(1))
+    multiplier = {"s": 1, "m": 60, "h": 3600, "d": 86400}[match.group(2) or "m"]
+    return min(max(amount * multiplier, 30), 366 * 86400), ""
+
+
+async def ai_answer(prompt, user_name):
+    if not GROQ_API_KEY:
+        return "ИИ пока не настроен. Добавь GROQ_API_KEY в переменные окружения."
+    payload = {
+        "model": GROQ_MODEL,
+        "messages": [
+            {"role": "system", "content": (
+                "Ты BobChat — дружелюбный помощник группового Telegram-чата. "
+                "Отвечай по-русски, естественно, с юмором по ситуации и без официоза. "
+                "Обычно отвечай кратко. Не выдумывай факты; если не знаешь — скажи."
+            )},
+            {"role": "user", "content": f"Сообщение от {user_name}: {prompt[:MAX_AI_CHARS]}"},
+        ],
+        "temperature": 0.8,
+        "max_tokens": 900,
+    }
     async with httpx.AsyncClient(timeout=45) as client:
-        r = await client.post(f"{AI_URL}/chat/completions",
-            headers={"Authorization":f"Bearer {AI_KEY}"}, json=payload)
-        r.raise_for_status()
-        return r.json()["choices"][0]["message"]["content"].strip()
+        response = await client.post(
+            f"{GROQ_BASE_URL}/chat/completions",
+            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+            json=payload,
+        )
+        response.raise_for_status()
+        return response.json()["choices"][0]["message"]["content"].strip()
+
 
 async def run_ai(message, prompt):
-    uid = message.from_user.id if message.from_user else 0
-    remain = AI_COOLDOWN - (time.monotonic() - ai_used[uid])
-    if remain > 0:
-        await message.reply(f"⏳ Подожди {remain:.1f} сек.")
+    if not prompt.strip():
+        await message.reply("Напиши вопрос после /ai или ответь на моё сообщение.")
         return
-    ai_used[uid] = time.monotonic()
-    status = await message.reply("🤖 Думаю…")
+    uid = message.from_user.id if message.from_user else 0
+    remain = AI_COOLDOWN - (time.monotonic() - ai_last_call[uid])
+    if remain > 0:
+        await message.reply(f"⏳ Подожди ещё {remain:.1f} сек.")
+        return
+    ai_last_call[uid] = time.monotonic()
+    status = await message.reply("🤖 Сейчас подумаю…")
     try:
-        answer = await ask_ai(prompt, message.from_user.first_name if message.from_user else "Участник")
-        await status.edit_text(safe(answer[:3900]))
+        answer = await ai_answer(prompt, display_name(message.from_user))
+        await status.edit_text(esc(answer[:3900]))
+    except httpx.HTTPStatusError as exc:
+        log.warning("AI API returned %s", exc.response.status_code)
+        await status.edit_text("⚠️ ИИ временно недоступен. Попробуй чуть позже.")
     except Exception:
         log.exception("AI request failed")
-        await status.edit_text("⚠️ ИИ временно недоступен. Попробуй позже.")
+        await status.edit_text("⚠️ Не получилось получить ответ. Попробуй позже.")
+
 
 @dp.message(Command("start"))
-async def start(m):
-    await m.answer("👋 <b>Привет! Я BobChat.</b> Модерация, антиспам, мини-игры и ИИ. Напиши /help.")
+async def start_cmd(message: Message):
+    await message.answer(
+        "👋 <b>Привет! Я BobChat.</b>\n"
+        "Я умею модерировать чат, запускать мини-игры, считать очки и отвечать на вопросы.\n"
+        "Команды и подсказки — /help"
+    )
 
-@dp.message(Command("help"))
-async def help_cmd(m):
-    await m.answer(
-        "<b>🛡 Модерация</b>\n/warn /warns /unwarn — предупреждения\n"
-        "/mute [время] [причина] /unmute\n/ban /unban ID /kick\n"
-        "/purge — ответом на сообщение /lock /unlock\n"
-        "/antispam_on /antispam_off /welcome_on /welcome_off\n/settings\n\n"
-        "<b>🎮 Развлечения</b>\n/roll [максимум] /coin /8ball вопрос\n"
-        "/choose вариант | вариант /truth /dare /quiz /guess число\n"
-        "«мой факт», «моё животное»\n\n<b>🤖 ИИ</b>\n/ai вопрос или ответь на сообщение бота.")
+
+@dp.message(Command("help", "commands"))
+async def help_cmd(message: Message):
+    await message.answer(
+        "<b>🛡 Модерация (админы)</b>\n"
+        "/warn /warns /unwarn — предупреждения\n"
+        "/mute 10m причина /unmute — мут (s/m/h/d)\n"
+        "/ban /unban ID /kick — блокировка и исключение\n"
+        "/purge — удалить сообщения от сообщения-ответа до команды\n"
+        "/lock /unlock — закрыть или открыть чат\n"
+        "/antispam_on /antispam_off /welcome_on /welcome_off\n"
+        "/settings — настройки чата\n\n"
+        "<b>🎮 Игры</b>\n"
+        "/quiz — викторина с вариантами\n"
+        "/guess — угадай число; /guess 7 — попытка\n"
+        "/hangman — виселица; затем отправляй буквы\n"
+        "/ttt — крестики-нолики с ботом\n"
+        "/rps камень|ножницы|бумага — игра с ботом\n"
+        "/duel — вызвать участника на дуэль (ответом на его сообщение)\n"
+        "/word — случайное слово; /wordchain слово — цепочка слов\n"
+        "/roll [максимум] /coin /8ball вопрос /choose вариант | вариант\n"
+        "/truth /dare — правда или действие\n\n"
+        "<b>✨ Фан-команды</b>\n"
+        "/ship — совместимость (ответом или @username)\n"
+        "/rate — оценка (ответом или самому себе)\n"
+        "/roast — шуточная прожарка; /compliment — комплимент\n"
+        "/fact /animal /profile /top — факты, животные, профиль и рейтинг\n"
+        "Также работают фразы «мой факт», «моё животное» и «Бобчат, ...».\n\n"
+        "<b>🤖 ИИ</b>\n"
+        "/ai вопрос — спросить ИИ; можно ответить на сообщение бота."
+    )
+
 
 @dp.message(Command("settings"))
-async def settings_cmd(m):
-    s = settings[m.chat.id]
-    await m.answer(f"⚙️ Антиспам: {'вкл' if s['antispam'] else 'выкл'}\nПриветствия: {'вкл' if s['welcome'] else 'выкл'}\nИИ: {'вкл' if s['ai'] else 'выкл'}\nПредупреждений до автобана: {WARN_LIMIT}\nНастройки и счёт хранятся в памяти и сбрасываются после перезапуска.")
+async def settings_cmd(message: Message):
+    s = chat_settings[message.chat.id]
+    await message.answer(
+        "⚙️ <b>Настройки чата</b>\n"
+        f"Антиспам: {'включён' if s['antispam'] else 'выключен'}\n"
+        f"Приветствия: {'включены' if s['welcome'] else 'выключены'}\n"
+        f"ИИ: {'включён' if s['ai'] else 'выключен'}\n"
+        f"Предупреждений до автобана: {WARN_LIMIT}\n"
+        "Статистика, игры и настройки хранятся только в оперативной памяти."
+    )
+
 
 @dp.message(Command("warn"))
-async def warn_cmd(m, c: CommandObject):
-    if not await admin_only(m): return
-    uid, reason = await target(m,c)
-    if uid is None: return
-    if m.from_user and uid == m.from_user.id:
-        await m.reply("Самому себе предупреждение не выдать 🙂"); return
-    key=(m.chat.id,uid); warns[key].append(reason or "Причина не указана")
-    count=len(warns[key])
+async def warn_cmd(message: Message, command: CommandObject):
+    if not await require_admin(message):
+        return
+    uid, reason = await resolve_target(message, command.args)
+    if uid is None:
+        return
+    if message.from_user and uid == message.from_user.id:
+        await message.reply("Самому себе предупреждение не выдать 🙂")
+        return
+    key = (message.chat.id, uid)
+    warns[key].append(reason or "Причина не указана")
+    count = len(warns[key])
     if count >= WARN_LIMIT:
         try:
-            await bot.ban_chat_member(m.chat.id,uid)
-            await m.answer(f"🚫 <code>{uid}</code> заблокирован: {count}/{WARN_LIMIT} предупреждений.")
-            warns.pop(key,None)
-        except TelegramBadRequest as e:
-            await m.answer(f"Предупреждение выдано, но автобан не выполнен: {safe(e)}")
+            await bot.ban_chat_member(message.chat.id, uid)
+            await message.answer(f"🚫 <code>{uid}</code> заблокирован: {count}/{WARN_LIMIT} предупреждений.")
+            warns.pop(key, None)
+        except TelegramBadRequest as exc:
+            await message.answer(f"Предупреждение выдано, но автобан не выполнен: {esc(exc)}")
     else:
-        await m.answer(f"⚠️ Предупреждение {count}/{WARN_LIMIT} участнику <code>{uid}</code>. {safe(reason or 'Причина не указана')}")
+        await message.answer(f"⚠️ Предупреждение {count}/{WARN_LIMIT} участнику <code>{uid}</code>.\n{esc(reason or 'Причина не указана')}")
+
 
 @dp.message(Command("warns"))
-async def warns_cmd(m,c: CommandObject):
-    uid,_=await target(m,c)
-    if uid is None:return
-    items=warns[(m.chat.id,uid)]
-    await m.reply("✅ Предупреждений нет." if not items else f"⚠️ <b>{len(items)}/{WARN_LIMIT}</b>\n" + "\n".join(f"{i}. {safe(x)}" for i,x in enumerate(items,1)))
+async def warns_cmd(message: Message, command: CommandObject):
+    uid, _ = await resolve_target(message, command.args)
+    if uid is None:
+        return
+    items = warns[(message.chat.id, uid)]
+    if not items:
+        await message.reply("✅ Предупреждений нет.")
+    else:
+        await message.reply(f"⚠️ <b>{len(items)}/{WARN_LIMIT}</b>\n" + "\n".join(f"{i}. {esc(x)}" for i, x in enumerate(items, 1)))
+
 
 @dp.message(Command("unwarn"))
-async def unwarn_cmd(m,c: CommandObject):
-    if not await admin_only(m):return
-    uid,_=await target(m,c)
-    if uid is None:return
-    if warns[(m.chat.id,uid)]:warns[(m.chat.id,uid)].pop()
-    await m.reply(f"✅ Предупреждения участника <code>{uid}</code>: {len(warns[(m.chat.id,uid)])}")
+async def unwarn_cmd(message: Message, command: CommandObject):
+    if not await require_admin(message):
+        return
+    uid, _ = await resolve_target(message, command.args)
+    if uid is None:
+        return
+    if warns[(message.chat.id, uid)]:
+        warns[(message.chat.id, uid)].pop()
+    await message.reply(f"✅ Предупреждений у <code>{uid}</code>: {len(warns[(message.chat.id, uid)])}")
+
 
 @dp.message(Command("mute"))
-async def mute_cmd(m,c: CommandObject):
-    if not await admin_only(m):return
-    uid,rest=await target(m,c)
-    if uid is None:return
-    parts=rest.split(maxsplit=1); seconds,reason=duration(parts[0]) if parts else (MUTE_MINUTES*60,"")
-    if len(parts)>1:reason=parts[1]
+async def mute_cmd(message: Message, command: CommandObject):
+    if not await require_admin(message):
+        return
+    uid, rest = await resolve_target(message, command.args)
+    if uid is None:
+        return
+    parts = rest.split(maxsplit=1)
+    seconds, reason = parse_duration(parts[0]) if parts else (600, "")
+    if len(parts) > 1:
+        reason = parts[1]
     try:
-        await bot.restrict_chat_member(m.chat.id,uid,permissions=ChatPermissions(can_send_messages=False),
-            until_date=datetime.now(timezone.utc)+timedelta(seconds=seconds))
-        await m.reply(f"🔇 Участник <code>{uid}</code> ограничен на {seconds//60} мин. {safe(reason)}")
-    except TelegramBadRequest as e:await m.reply(f"Не удалось выдать мут: {safe(e)}")
+        await bot.restrict_chat_member(
+            message.chat.id, uid,
+            permissions=ChatPermissions(can_send_messages=False),
+            until_date=datetime.now(timezone.utc) + timedelta(seconds=seconds),
+        )
+        await message.reply(f"🔇 <code>{uid}</code> получил мут на {max(1, seconds // 60)} мин.\n{esc(reason)}")
+    except TelegramBadRequest as exc:
+        await message.reply(f"Не удалось выдать мут: {esc(exc)}")
+
 
 @dp.message(Command("unmute"))
-async def unmute_cmd(m,c: CommandObject):
-    if not await admin_only(m):return
-    uid,_=await target(m,c)
-    if uid is None:return
+async def unmute_cmd(message: Message, command: CommandObject):
+    if not await require_admin(message):
+        return
+    uid, _ = await resolve_target(message, command.args)
+    if uid is None:
+        return
     try:
-        await bot.restrict_chat_member(m.chat.id,uid,permissions=ChatPermissions(can_send_messages=True,can_send_audios=True,can_send_documents=True,can_send_photos=True,can_send_videos=True,can_send_video_notes=True,can_send_voice_notes=True,can_send_polls=True,can_send_other_messages=True,can_add_web_page_previews=True))
-        await m.reply(f"🔊 Мут снят: <code>{uid}</code>")
-    except TelegramBadRequest as e:await m.reply(f"Не удалось снять мут: {safe(e)}")
+        await bot.restrict_chat_member(
+            message.chat.id, uid,
+            permissions=ChatPermissions(
+                can_send_messages=True, can_send_audios=True, can_send_documents=True,
+                can_send_photos=True, can_send_videos=True, can_send_video_notes=True,
+                can_send_voice_notes=True, can_send_polls=True, can_send_other_messages=True,
+                can_add_web_page_previews=True,
+            ),
+        )
+        await message.reply(f"🔊 Мут снят: <code>{uid}</code>")
+    except TelegramBadRequest as exc:
+        await message.reply(f"Не удалось снять мут: {esc(exc)}")
 
-@dp.message(Command("ban","kick"))
-async def ban_kick(m,c: CommandObject):
-    if not await admin_only(m):return
-    uid,_=await target(m,c)
-    if uid is None:return
+
+@dp.message(Command("ban", "kick"))
+async def ban_kick_cmd(message: Message, command: CommandObject):
+    if not await require_admin(message):
+        return
+    uid, _ = await resolve_target(message, command.args)
+    if uid is None:
+        return
     try:
-        await bot.ban_chat_member(m.chat.id,uid)
-        if c.command=="kick":await bot.unban_chat_member(m.chat.id,uid,only_if_banned=True)
-        await m.reply(("👢 Исключён: " if c.command=="kick" else "🚫 Заблокирован: ")+f"<code>{uid}</code>")
-    except TelegramBadRequest as e:await m.reply(f"Не удалось выполнить: {safe(e)}")
+        await bot.ban_chat_member(message.chat.id, uid)
+        if command.command == "kick":
+            await bot.unban_chat_member(message.chat.id, uid, only_if_banned=True)
+            await message.reply(f"👢 Участник <code>{uid}</code> исключён.")
+        else:
+            await message.reply(f"🚫 Участник <code>{uid}</code> заблокирован.")
+    except TelegramBadRequest as exc:
+        await message.reply(f"Не удалось выполнить: {esc(exc)}")
+
 
 @dp.message(Command("unban"))
-async def unban_cmd(m,c: CommandObject):
-    if not await admin_only(m):return
-    if not (c.args or "").strip().isdigit():await m.reply("Использование: /unban ID");return
+async def unban_cmd(message: Message, command: CommandObject):
+    if not await require_admin(message):
+        return
+    raw = (command.args or "").strip()
+    if not re.fullmatch(r"-?\d+", raw):
+        await message.reply("Использование: /unban числовой_ID")
+        return
     try:
-        await bot.unban_chat_member(m.chat.id,int(c.args.strip()),only_if_banned=True);await m.reply("✅ Разбан выполнен.")
-    except TelegramBadRequest as e:await m.reply(f"Не удалось разбанить: {safe(e)}")
+        await bot.unban_chat_member(message.chat.id, int(raw), only_if_banned=True)
+        await message.reply("✅ Разбан выполнен.")
+    except TelegramBadRequest as exc:
+        await message.reply(f"Не удалось разбанить: {esc(exc)}")
+
 
 @dp.message(Command("lock"))
-async def lock(m):
-    if not await admin_only(m):return
-    try:await bot.set_chat_permissions(m.chat.id,ChatPermissions(can_send_messages=False));await m.reply("🔒 Чат закрыт.")
-    except TelegramBadRequest as e:await m.reply(f"Ошибка: {safe(e)}")
+async def lock_cmd(message: Message):
+    if not await require_admin(message):
+        return
+    try:
+        await bot.set_chat_permissions(message.chat.id, ChatPermissions(can_send_messages=False))
+        await message.reply("🔒 Чат закрыт для обычных участников.")
+    except TelegramBadRequest as exc:
+        await message.reply(f"Ошибка: {esc(exc)}")
+
 
 @dp.message(Command("unlock"))
-async def unlock(m):
-    if not await admin_only(m):return
+async def unlock_cmd(message: Message):
+    if not await require_admin(message):
+        return
     try:
-        await bot.set_chat_permissions(m.chat.id,ChatPermissions(can_send_messages=True,can_send_audios=True,can_send_documents=True,can_send_photos=True,can_send_videos=True,can_send_video_notes=True,can_send_voice_notes=True,can_send_polls=True,can_send_other_messages=True,can_add_web_page_previews=True))
-        await m.reply("🔓 Чат открыт.")
-    except TelegramBadRequest as e:await m.reply(f"Ошибка: {safe(e)}")
+        await bot.set_chat_permissions(
+            message.chat.id,
+            ChatPermissions(
+                can_send_messages=True, can_send_audios=True, can_send_documents=True,
+                can_send_photos=True, can_send_videos=True, can_send_video_notes=True,
+                can_send_voice_notes=True, can_send_polls=True, can_send_other_messages=True,
+                can_add_web_page_previews=True,
+            ),
+        )
+        await message.reply("🔓 Чат снова открыт.")
+    except TelegramBadRequest as exc:
+        await message.reply(f"Ошибка: {esc(exc)}")
+
 
 @dp.message(Command("purge"))
-async def purge(m):
-    if not await admin_only(m):return
-    if not m.reply_to_message:await m.reply("Ответь на сообщение, с которого начать удаление.");return
-    deleted=0
-    for mid in range(m.reply_to_message.message_id,m.message_id+1):
-        try:await bot.delete_message(m.chat.id,mid);deleted+=1
-        except TelegramBadRequest:pass
-    await m.answer(f"🧹 Удалено: {deleted}")
+async def purge_cmd(message: Message):
+    if not await require_admin(message):
+        return
+    if not message.reply_to_message:
+        await message.reply("Ответь на сообщение, с которого начать удаление.")
+        return
+    deleted = 0
+    start_id = message.reply_to_message.message_id
+    for message_id in range(start_id, message.message_id + 1):
+        try:
+            await bot.delete_message(message.chat.id, message_id)
+            deleted += 1
+        except TelegramBadRequest:
+            pass
+    await message.answer(f"🧹 Удалено сообщений: {deleted}")
 
-@dp.message(Command("antispam_on","antispam_off","welcome_on","welcome_off"))
-async def toggles(m):
-    if not await admin_only(m):return
-    key="antispam" if "antispam" in m.text else "welcome"
-    value=m.text.endswith("on");settings[m.chat.id][key]=value
-    await m.reply(f"✅ {key}: {'включено' if value else 'выключено'}")
 
-@dp.message(Command("roll"))
-async def roll(m,c:CommandObject):
-    try:n=max(2,min(int(c.args or "100"),1000000))
-    except ValueError:n=100
-    await m.reply(f"🎲 Выпало: <b>{random.randint(1,n)}</b> из {n}")
+@dp.message(Command("antispam_on", "antispam_off", "welcome_on", "welcome_off"))
+async def toggle_cmd(message: Message):
+    if not await require_admin(message):
+        return
+    cmd = message.text.split()[0].split("@")[0].lstrip("/").lower()
+    key = "antispam" if cmd.startswith("antispam") else "welcome"
+    value = cmd.endswith("_on")
+    chat_settings[message.chat.id][key] = value
+    await message.reply(f"✅ {key}: {'включён' if value else 'выключен'}")
+
+
+# ---------- Игры ----------
+
+@dp.message(Command("roll", "dice"))
+async def roll_cmd(message: Message, command: CommandObject):
+    try:
+        maximum = max(2, min(int((command.args or "100").strip()), 1_000_000))
+    except ValueError:
+        maximum = 100
+    result = random.randint(1, maximum)
+    add_xp(message.from_user.id, 1)
+    await message.reply(f"🎲 Выпало <b>{result}</b> из {maximum}.")
+
 
 @dp.message(Command("coin"))
-async def coin(m):await m.reply(random.choice(["🪙 Орёл!","🪙 Решка!"]))
+async def coin_cmd(message: Message):
+    await message.reply(random.choice(["🪙 Орёл!", "🪙 Решка!"]))
+
 
 @dp.message(Command("8ball"))
-async def ball(m,c:CommandObject):
-    if not (c.args or "").strip():await m.reply("Добавь вопрос после /8ball.");return
-    await m.reply("🎱 "+random.choice(["Определённо да.","Скорее да.","Звёзды молчат.","Спроси позже.","Скорее нет.","Шансы высоки!"]))
+async def ball_cmd(message: Message, command: CommandObject):
+    if not (command.args or "").strip():
+        await message.reply("Задай вопрос: /8ball Я сегодня выиграю?")
+        return
+    await message.reply("🎱 " + random.choice(EIGHTBALL))
+
 
 @dp.message(Command("choose"))
-async def choose(m,c:CommandObject):
-    opts=[x.strip() for x in (c.args or "").split("|") if x.strip()]
-    await m.reply("🤔 Мой выбор: <b>"+safe(random.choice(opts))+"</b>" if len(opts)>=2 else "Пример: /choose чай | кофе")
+async def choose_cmd(message: Message, command: CommandObject):
+    options = [x.strip() for x in (command.args or "").split("|") if x.strip()]
+    if len(options) < 2:
+        await message.reply("Пример: /choose пицца | суши | бургеры")
+        return
+    await message.reply("🤔 Мой выбор: <b>" + esc(random.choice(options)) + "</b>")
+
 
 @dp.message(Command("truth"))
-async def truth(m):await m.reply("💬 Правда: "+random.choice(["Какой у тебя странный талант?","Чего ты боишься?","Какой поступок вспоминаешь со смехом?","Какую песню любишь тайком?"]))
+async def truth_cmd(message: Message):
+    await message.reply("💬 <b>Правда:</b> " + random.choice(TRUTHS))
+
 
 @dp.message(Command("dare"))
-async def dare(m):await m.reply("🔥 Действие: "+random.choice(["Напиши следующее сообщение рифмой.","Отправь кому-нибудь комплимент.","Опиши себя тремя эмодзи.","Придумай прозвище чату."]))
+async def dare_cmd(message: Message):
+    await message.reply("🔥 <b>Действие:</b> " + random.choice(DARES))
+
 
 @dp.message(Command("quiz"))
-async def quiz_cmd(m):
-    q,a=random.choice([("Сколько будет 9 × 7?","63"),("Какая планета — Красная?","марс"),("Сколько сторон у шестиугольника?","6"),("Столица Японии?","токио")])
-    quiz[m.chat.id]=(a,time.time()+90);await m.reply(f"🧠 {q} Ответь в течение 90 секунд.")
+async def quiz_cmd(message: Message):
+    q, options, correct = random.choice(QUIZZES)
+    quiz_games[message.chat.id] = {
+        "answer": options[correct].lower(), "expires": time.monotonic() + 90,
+        "host": message.from_user.id,
+    }
+    rows = []
+    for index, option in enumerate(options):
+        rows.append([InlineKeyboardButton(text=option, callback_data=f"quiz:{message.chat.id}:{index}")])
+    quiz_games[message.chat.id]["options"] = options
+    quiz_games[message.chat.id]["correct_index"] = correct
+    await message.answer("🧠 <b>Викторина!</b>\n" + esc(q) + "\n\nВыбери ответ:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@dp.callback_query(F.data.startswith("quiz:"))
+async def quiz_callback(callback: CallbackQuery):
+    try:
+        _, chat_raw, index_raw = callback.data.split(":")
+        chat_id, index = int(chat_raw), int(index_raw)
+        game = quiz_games.get(chat_id)
+        if not game or time.monotonic() > game["expires"]:
+            quiz_games.pop(chat_id, None)
+            await callback.answer("Раунд уже закончился.", show_alert=True)
+            return
+        if index == game["correct_index"]:
+            user_stats[callback.from_user.id]["wins"] += 1
+            user_stats[callback.from_user.id]["xp"] += 10
+            await callback.message.edit_text(f"✅ Верно, {esc(callback.from_user.first_name)}! +10 XP.\nОтвет: <b>{esc(game['answer'])}</b>")
+            quiz_games.pop(chat_id, None)
+        else:
+            await callback.answer("Не-а, попробуй ещё!", show_alert=False)
+    except Exception:
+        log.exception("Quiz callback failed")
+        await callback.answer("Не удалось обработать ответ.")
+
 
 @dp.message(Command("guess"))
-async def guess(m,c:CommandObject):
-    try:n=int(c.args)
-    except (ValueError,TypeError):await m.reply("Укажи число от 1 до 10: /guess 7");return
-    secret=random.randint(1,10)
-    if n==secret:scores[m.from_user.id]+=1;await m.reply(f"🎉 Угадал! Очки: {scores[m.from_user.id]}")
-    else:await m.reply(f"Не угадал — было {secret}.")
+async def guess_cmd(message: Message, command: CommandObject):
+    chat_id = message.chat.id
+    if not (command.args or "").strip():
+        number = random.randint(1, 100)
+        guess_games[chat_id] = {"number": number, "expires": time.monotonic() + 120}
+        await message.reply("🔢 Я загадал число от 1 до 100. У тебя 2 минуты — пиши число!")
+        return
+    game = guess_games.get(chat_id)
+    if not game or time.monotonic() > game["expires"]:
+        await message.reply("Сначала запусти игру: /guess")
+        return
+    try:
+        value = int(command.args.strip())
+    except ValueError:
+        await message.reply("Нужно целое число.")
+        return
+    if not 1 <= value <= 100:
+        await message.reply("Число должно быть от 1 до 100.")
+    elif value == game["number"]:
+        guess_games.pop(chat_id, None)
+        user_stats[message.from_user.id]["wins"] += 1
+        user_stats[message.from_user.id]["xp"] += 15
+        await message.reply(f"🎉 Угадал! +15 XP, {mention(message.from_user)}!")
+    elif value < game["number"]:
+        await message.reply("⬆️ Моё число больше!")
+    else:
+        await message.reply("⬇️ Моё число меньше!")
+
+
+@dp.message(Command("hangman"))
+async def hangman_cmd(message: Message):
+    word = random.choice(HANGMAN_WORDS)
+    hangman_games[message.chat.id] = {"word": word, "used": set(), "mistakes": 0, "expires": time.monotonic() + 300}
+    await message.answer("🎭 <b>Виселица!</b>\nОтправляй по одной букве. 5 минут на раунд.\n\n" + "_ " * len(word))
+
+
+@dp.message(Command("ttt"))
+async def ttt_cmd(message: Message):
+    board = [" "] * 9
+    ttt_games[message.chat.id] = {"board": board, "user": message.from_user.id, "expires": time.monotonic() + 180}
+    await send_ttt_board(message, board, "Твой ход — ты ❌, я ⭕.")
+
+
+async def send_ttt_board(message, board, text):
+    buttons = []
+    for row in range(3):
+        buttons.append([
+            InlineKeyboardButton(
+                text=board[row * 3 + col] if board[row * 3 + col] != " " else "·",
+                callback_data=f"ttt:{message.chat.id}:{row * 3 + col}",
+            )
+            for col in range(3)
+        ])
+    await message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
+
+def ttt_winner(board):
+    lines = [(0,1,2),(3,4,5),(6,7,8),(0,3,6),(1,4,7),(2,5,8),(0,4,8),(2,4,6)]
+    for a,b,c in lines:
+        if board[a] != " " and board[a] == board[b] == board[c]:
+            return board[a]
+    return "draw" if " " not in board else None
+
+
+@dp.callback_query(F.data.startswith("ttt:"))
+async def ttt_callback(callback: CallbackQuery):
+    try:
+        _, chat_raw, pos_raw = callback.data.split(":")
+        chat_id, pos = int(chat_raw), int(pos_raw)
+        game = ttt_games.get(chat_id)
+        if not game or time.monotonic() > game["expires"]:
+            ttt_games.pop(chat_id, None)
+            await callback.answer("Игра закончилась.", show_alert=True)
+            return
+        if callback.from_user.id != game["user"]:
+            await callback.answer("Это не твоя партия 🙂", show_alert=True)
+            return
+        board = game["board"]
+        if board[pos] != " ":
+            await callback.answer("Клетка занята.")
+            return
+        board[pos] = "❌"
+        winner = ttt_winner(board)
+        if winner:
+            ttt_games.pop(chat_id, None)
+            text = "🎉 Ты победил!" if winner == "❌" else "🤝 Ничья!"
+            if winner == "❌":
+                user_stats[callback.from_user.id]["wins"] += 1
+                user_stats[callback.from_user.id]["xp"] += 20
+            await callback.message.edit_text(text, reply_markup=None)
+            await callback.message.answer("Финальная доска:\n" + "\n".join(" | ".join(board[i:i+3]) for i in (0,3,6)))
+            await callback.answer()
+            return
+        free = [i for i, v in enumerate(board) if v == " "]
+        if free:
+            # Бот предпочитает выигрыш, затем блокирует немедленную победу игрока.
+            move = None
+            for mark in ("⭕", "❌"):
+                for p in free:
+                    board[p] = mark
+                    if ttt_winner(board) == mark:
+                        move = p
+                        break
+                    board[p] = " "
+                if move is not None:
+                    break
+            if move is None:
+                move = random.choice(free)
+            board[move] = "⭕"
+        winner = ttt_winner(board)
+        if winner:
+            ttt_games.pop(chat_id, None)
+            await callback.message.edit_text("🤖 Я выиграл! Реванш? /ttt", reply_markup=None)
+            await callback.message.answer("\n".join(" | ".join(board[i:i+3]) for i in (0,3,6)))
+        else:
+            buttons = [[InlineKeyboardButton(text=board[r*3+c] if board[r*3+c] != " " else "·", callback_data=f"ttt:{chat_id}:{r*3+c}") for c in range(3)] for r in range(3)]
+            await callback.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+            await callback.answer("Твой ход!")
+    except Exception:
+        log.exception("TTT callback failed")
+        await callback.answer("Ошибка игры.")
+
+
+@dp.message(Command("rps"))
+async def rps_cmd(message: Message, command: CommandObject):
+    choice = (command.args or "").strip().lower()
+    aliases = {"к": "камень", "н": "ножницы", "б": "бумага"}
+    choice = aliases.get(choice, choice)
+    if choice not in RPS_EMOJI:
+        await message.reply("Выбери: /rps камень, /rps ножницы или /rps бумага")
+        return
+    bot_choice = random.choice(list(RPS_EMOJI))
+    if choice == bot_choice:
+        result = "Ничья!"
+    elif RPS_BEATS[choice] == bot_choice:
+        result = "Ты победил! +5 XP 🎉"
+        user_stats[message.from_user.id]["wins"] += 1
+        user_stats[message.from_user.id]["xp"] += 5
+    else:
+        result = "В этот раз я победил 😎"
+    await message.reply(f"{RPS_EMOJI[choice]} Ты — <b>{choice}</b>\n{RPS_EMOJI[bot_choice]} Я — <b>{bot_choice}</b>\n\n{result}")
+
+
+@dp.message(Command("duel"))
+async def duel_cmd(message: Message):
+    if not message.reply_to_message or not message.reply_to_message.from_user:
+        await message.reply("Ответь командой /duel на сообщение участника, чтобы вызвать его на дуэль.")
+        return
+    opponent = message.reply_to_message.from_user
+    if opponent.is_bot or opponent.id == message.from_user.id:
+        await message.reply("С этим соперником дуэль не получится 🙂")
+        return
+    key = (message.chat.id, opponent.id)
+    duel_games[key] = {"challenger": message.from_user.id, "expires": time.monotonic() + 60}
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="⚔️ Принять", callback_data=f"duel:yes:{message.chat.id}:{opponent.id}"),
+        InlineKeyboardButton(text="🙅 Отказаться", callback_data=f"duel:no:{message.chat.id}:{opponent.id}"),
+    ]])
+    await message.reply(f"{mention(opponent)}, тебя вызывает на дуэль {mention(message.from_user)}!", reply_markup=keyboard)
+
+
+@dp.callback_query(F.data.startswith("duel:"))
+async def duel_callback(callback: CallbackQuery):
+    try:
+        _, decision, chat_raw, opponent_raw = callback.data.split(":")
+        chat_id, opponent_id = int(chat_raw), int(opponent_raw)
+        key = (chat_id, opponent_id)
+        game = duel_games.get(key)
+        if not game or time.monotonic() > game["expires"]:
+            duel_games.pop(key, None)
+            await callback.answer("Вызов уже истёк.", show_alert=True)
+            return
+        if callback.from_user.id != opponent_id:
+            await callback.answer("Ответить на вызов может только тот, кого вызвали.", show_alert=True)
+            return
+        duel_games.pop(key, None)
+        if decision == "no":
+            await callback.message.edit_text("Дуэль отклонена. Мир во всём чате 🕊")
+        else:
+            winner = random.choice([game["challenger"], opponent_id])
+            user_stats[winner]["wins"] += 1
+            user_stats[winner]["xp"] += 20
+            await callback.message.edit_text(f"⚔️ Дуэль состоялась! Победитель: <a href='tg://user?id={winner}'>боец {winner}</a>! +20 XP")
+        await callback.answer()
+    except Exception:
+        log.exception("Duel callback failed")
+        await callback.answer("Не удалось обработать дуэль.")
+
+
+@dp.message(Command("word"))
+async def word_cmd(message: Message):
+    await message.reply("🔤 Слово дня: <b>" + esc(random.choice(WORDS)) + "</b>\nПопробуй составить из него самое длинное слово!")
+
+
+@dp.message(Command("wordchain"))
+async def wordchain_cmd(message: Message, command: CommandObject):
+    word = (command.args or "").strip().lower().replace("ё", "е")
+    if not re.fullmatch(r"[а-я]{2,30}", word):
+        await message.reply("Напиши слово кириллицей: /wordchain яблоко")
+        return
+    game = wordchain_games.get(message.chat.id)
+    if not game:
+        wordchain_games[message.chat.id] = {"last": word, "used": {word}, "expires": time.monotonic() + 180}
+        await message.reply(f"🔗 Начали цепочку! Следующее слово должно начинаться на «{word[-1]}».")
+        return
+    if time.monotonic() > game["expires"]:
+        wordchain_games.pop(message.chat.id, None)
+        await message.reply("⏰ Цепочка истекла. Начни новую командой /wordchain слово.")
+        return
+    if word in game["used"] or word[0] != game["last"][-1]:
+        await message.reply(f"Не подходит! Нужно новое слово на «{game['last'][-1]}».")
+        return
+    game["last"] = word
+    game["used"].add(word)
+    game["expires"] = time.monotonic() + 180
+    user_stats[message.from_user.id]["xp"] += 2
+    await message.reply(f"✅ Принято: <b>{esc(word)}</b>. Следующая буква — «{word[-1]}». +2 XP")
+
+
+# ---------- Развлекательные и социальные команды ----------
+
+@dp.message(Command("fact"))
+async def fact_cmd(message: Message):
+    await message.reply("🧠 " + random.choice(FACTS))
+
+
+@dp.message(Command("animal"))
+async def animal_cmd(message: Message):
+    animal, description = random.choice(ANIMALS)
+    await message.reply(f"🐾 Сегодня ты — <b>{animal}</b>!\n{esc(description)}")
+
+
+@dp.message(Command("compliment"))
+async def compliment_cmd(message: Message):
+    target_user = message.reply_to_message.from_user if message.reply_to_message and message.reply_to_message.from_user else message.from_user
+    await message.reply(f"💖 {mention(target_user)}, {random.choice(COMPLIMENTS)}")
+
+
+@dp.message(Command("roast"))
+async def roast_cmd(message: Message):
+    target_user = message.reply_to_message.from_user if message.reply_to_message and message.reply_to_message.from_user else message.from_user
+    await message.reply(f"🔥 {mention(target_user)}, {random.choice(ROASTS)}")
+
+
+@dp.message(Command("rate"))
+async def rate_cmd(message: Message):
+    target_user = message.reply_to_message.from_user if message.reply_to_message and message.reply_to_message.from_user else message.from_user
+    rating = random.randint(0, 100)
+    await message.reply(f"📊 {mention(target_user)} на сегодня — <b>{rating}/100</b> баллов. " + ("Легенда!" if rating > 90 else "Есть куда расти 😄" if rating < 30 else "Вполне достойно!"))
+
+
+@dp.message(Command("ship"))
+async def ship_cmd(message: Message, command: CommandObject):
+    if message.reply_to_message and message.reply_to_message.from_user:
+        first = message.from_user
+        second = message.reply_to_message.from_user
+    else:
+        first = message.from_user
+        raw = (command.args or "").strip()
+        if raw:
+            second = None
+            username = raw.lstrip("@")
+            try:
+                second = await bot.get_chat(username)
+            except Exception:
+                await message.reply("Не нашёл пользователя. Ответь /ship на его сообщение.")
+                return
+        else:
+            await message.reply("Ответь /ship на сообщение другого участника.")
+            return
+    score = random.randint(0, 100)
+    filled = round(score / 10)
+    bar = "❤️" * filled + "🖤" * (10 - filled)
+    name2 = getattr(second, "first_name", None) or getattr(second, "title", None) or "второй участник"
+    await message.reply(f"💘 <b>Совместимость</b>\n{esc(display_name(first))} + {esc(name2)}\n{bar}\n<b>{score}%</b> — " + ("идеальная пара!" if score >= 85 else "искра есть!" if score >= 60 else "дружба — тоже прекрасно." if score >= 35 else "это будет интересный сюжет 😅"))
+
+
+@dp.message(Command("profile", "me"))
+async def profile_cmd(message: Message):
+    user = message.from_user
+    stats = user_stats[user.id]
+    level = stats["xp"] // 100 + 1
+    await message.reply(
+        f"👤 <b>Профиль {esc(display_name(user))}</b>\n"
+        f"⭐ Уровень: <b>{level}</b>\n"
+        f"✨ Опыт: <b>{stats['xp']} XP</b>\n"
+        f"💬 Сообщений замечено: <b>{stats['messages']}</b>\n"
+        f"🏆 Побед: <b>{stats['wins']}</b>"
+    )
+
+
+@dp.message(Command("top", "leaderboard"))
+async def top_cmd(message: Message):
+    if not user_stats:
+        await message.reply("Пока рейтинг пуст. Поиграем? /help")
+        return
+    rows = sorted(user_stats.items(), key=lambda item: (item[1]["xp"], item[1]["wins"]), reverse=True)[:10]
+    lines = ["🏆 <b>Топ участников по XP</b>"]
+    for index, (uid, stats) in enumerate(rows, 1):
+        try:
+            chat_member = await bot.get_chat_member(message.chat.id, uid)
+            name = display_name(chat_member.user)
+        except Exception:
+            name = f"Участник {uid}"
+        lines.append(f"{index}. {esc(name)} — <b>{stats['xp']} XP</b>")
+    await message.reply("\n".join(lines))
+
 
 @dp.message(Command("ai"))
-async def ai_cmd(m,c:CommandObject):
-    prompt=(c.args or "").strip()
-    if not prompt and m.reply_to_message:prompt=m.reply_to_message.text or m.reply_to_message.caption or ""
-    if prompt:await run_ai(m,prompt)
-    else:await m.reply("Напиши вопрос после /ai.")
+async def ai_cmd(message: Message, command: CommandObject):
+    prompt = (command.args or "").strip()
+    if not prompt and message.reply_to_message:
+        prompt = message.reply_to_message.text or message.reply_to_message.caption or ""
+    await run_ai(message, prompt)
+
+
+# ---------- Приветствия, антифлуд, триггеры и ИИ по ответу ----------
 
 @dp.message(F.new_chat_members)
-async def welcome(m):
-    if not settings[m.chat.id]["welcome"]:return
-    me=await bot.get_me()
-    for u in m.new_chat_members:
-        if u.id!=me.id:await m.answer(f"👋 Добро пожаловать, {who(u)}!")
+async def welcome_new_members(message: Message):
+    if not chat_settings[message.chat.id]["welcome"]:
+        return
+    me = await bot.get_me()
+    for member in message.new_chat_members:
+        if member.id != me.id:
+            await message.answer(f"👋 Добро пожаловать, {mention(member)}! Осваивайся и загляни в /help.")
+
 
 @dp.message(F.text)
-async def text_features(m):
-    if not m.from_user or m.from_user.is_bot:return
-    text=m.text.strip();chat=m.chat.id;uid=m.from_user.id
-    q=quiz.get(chat)
-    if q and time.time()<q[1] and text.lower().strip(" .!?")==q[0]:
-        scores[uid]+=1;quiz.pop(chat,None);await m.reply(f"✅ Верно! +1 очко. Всего: {scores[uid]}");return
-    if m.chat.type in (ChatType.GROUP,ChatType.SUPERGROUP) and settings[chat]["antispam"] and not await admin(m,uid):
-        now=time.monotonic();key=(chat,uid);window=flood[key]
-        while window and now-window[0]>FLOOD_SECONDS:window.popleft()
-        window.append(now);normalized=re.sub(r"\s+"," ",text.lower()).strip()
-        old=last_text.get(key);last_text[key]=(normalized,now)
-        if len(window)>FLOOD_LIMIT or (old and old[0]==normalized and now-old[1]<12):
-            try:
-                await m.delete()
-                await bot.restrict_chat_member(chat,uid,permissions=ChatPermissions(can_send_messages=False),until_date=datetime.now(timezone.utc)+timedelta(minutes=1))
-                await bot.send_message(chat,f"🛡 {who(m.from_user)}, антиспам ограничил отправку на 1 минуту.")
-            except (TelegramBadRequest,TelegramForbiddenError):pass
+async def text_router(message: Message):
+    if not message.from_user or message.from_user.is_bot:
+        return
+    text = message.text.strip()
+    if not text or text.startswith("/"):
+        return
+    uid, chat_id = message.from_user.id, message.chat.id
+    add_xp(uid, 1)
+
+    # Игровые ходы по обычному тексту.
+    hangman = hangman_games.get(chat_id)
+    if hangman and time.monotonic() < hangman["expires"] and re.fullmatch(r"[а-яёА-ЯЁ]", text):
+        letter = text.lower().replace("ё", "е")
+        word = hangman["word"].replace("ё", "е")
+        if letter in hangman["used"]:
+            await message.reply("Эту букву уже называли.")
             return
-    low=text.lower()
-    if low=="мой факт":await m.reply("🧠 "+random.choice(["У осьминога три сердца.","Банан — ягода с точки зрения ботаники.","У акул хрящевой скелет.","У коал уникальные отпечатки пальцев."]));return
-    if low in ("моё животное","мое животное"):await m.reply(random.choice(["🦊 Сегодня ты лиса — стратег.","🐼 Сегодня ты панда — мастер спокойствия.","🦦 Сегодня ты выдра — душа компании.","🦉 Сегодня ты сова — ночной мыслитель."]));return
-    if low in ("бобчат","bobchat"):await m.reply("На связи 😎");return
-    if low.startswith("бобчат,") and settings[chat]["ai"]:await run_ai(m,text.split(",",1)[1].strip());return
-    if m.reply_to_message and m.reply_to_message.from_user and settings[chat]["ai"]:
-        me=await bot.get_me()
-        if m.reply_to_message.from_user.id==me.id:await run_ai(m,text)
+        hangman["used"].add(letter)
+        if letter not in word:
+            hangman["mistakes"] += 1
+        shown = " ".join(ch if ch in hangman["used"] else "＿" for ch in word)
+        misses = hangman["mistakes"]
+        if all(ch in hangman["used"] for ch in word):
+            hangman_games.pop(chat_id, None)
+            user_stats[uid]["wins"] += 1
+            user_stats[uid]["xp"] += 20
+            await message.reply(f"🎉 Победа! Слово: <b>{esc(hangman['word'])}</b>. +20 XP")
+        elif misses >= 6:
+            hangman_games.pop(chat_id, None)
+            await message.reply(f"💀 Виселица завершена!\n{HANGMAN_PICS[-1]}\nСлово было: <b>{esc(hangman['word'])}</b>")
+        else:
+            await message.reply(f"{HANGMAN_PICS[misses]}\n\n{shown}\nОшибок: {misses}/6\nБуквы: {esc(', '.join(sorted(hangman['used'])))}")
+        return
+
+    # Ответы в викторине и игре в число.
+    quiz = quiz_games.get(chat_id)
+    if quiz and time.monotonic() < quiz["expires"] and text.lower().strip(" .!?") == quiz["answer"]:
+        quiz_games.pop(chat_id, None)
+        user_stats[uid]["wins"] += 1
+        user_stats[uid]["xp"] += 10
+        await message.reply(f"✅ Верно, {mention(message.from_user)}! +10 XP")
+        return
+
+    guess = guess_games.get(chat_id)
+    if guess and time.monotonic() < guess["expires"] and text.isdigit():
+        value = int(text)
+        if value == guess["number"]:
+            guess_games.pop(chat_id, None)
+            user_stats[uid]["wins"] += 1
+            user_stats[uid]["xp"] += 15
+            await message.reply(f"🎉 Угадал! +15 XP, {mention(message.from_user)}!")
+        elif 1 <= value <= 100:
+            await message.reply("⬆️ Больше!" if value < guess["number"] else "⬇️ Меньше!")
+        return
+
+    # Антифлуд: администраторов не трогаем.
+    if message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP) and chat_settings[chat_id]["antispam"] and not await is_admin(message, uid):
+        now = time.monotonic()
+        key = (chat_id, uid)
+        events = flood_events[key]
+        while events and now - events[0] > FLOOD_WINDOW:
+            events.popleft()
+        events.append(now)
+        normalized = re.sub(r"\s+", " ", text.lower()).strip()
+        previous = last_messages.get(key)
+        last_messages[key] = (normalized, now)
+        flood = len(events) > FLOOD_LIMIT
+        duplicate = bool(previous and previous[0] == normalized and now - previous[1] < 12)
+        if flood or duplicate:
+            try:
+                await message.delete()
+                await bot.restrict_chat_member(
+                    chat_id, uid, permissions=ChatPermissions(can_send_messages=False),
+                    until_date=datetime.now(timezone.utc) + timedelta(minutes=FLOOD_MUTE_MINUTES),
+                )
+                await bot.send_message(chat_id, f"🛡 {mention(message.from_user)}, антиспам ограничил отправку на {FLOOD_MUTE_MINUTES} мин.")
+            except (TelegramBadRequest, TelegramForbiddenError):
+                log.info("Could not apply anti-flood restriction in chat %s", chat_id)
+            return
+
+    lower = text.lower()
+    if lower == "мой факт":
+        await message.reply("🧠 " + random.choice(FACTS))
+        return
+    if lower in ("моё животное", "мое животное"):
+        animal, description = random.choice(ANIMALS)
+        await message.reply(f"🐾 Сегодня ты — <b>{animal}</b>!\n{esc(description)}")
+        return
+    if lower in ("бобчат", "bobchat"):
+        await message.reply("На связи 😎")
+        return
+    if lower.startswith("бобчат,") and chat_settings[chat_id]["ai"]:
+        await run_ai(message, text.split(",", 1)[1].strip())
+        return
+
+    if message.reply_to_message and message.reply_to_message.from_user and chat_settings[chat_id]["ai"]:
+        me = await bot.get_me()
+        if message.reply_to_message.from_user.id == me.id:
+            await run_ai(message, text)
+
+
+@dp.errors()
+async def error_handler(event):
+    log.error("Unhandled update error: %r", event.exception, exc_info=event.exception)
+
 
 async def main():
-    me=await bot.get_me();log.info("Starting as @%s",me.username)
+    me = await bot.get_me()
+    log.info("Starting BobChat as @%s", me.username)
     await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot,allowed_updates=dp.resolve_used_update_types())
+    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
-if __name__=="__main__":
-    try:asyncio.run(main())
-    except (KeyboardInterrupt,SystemExit):log.info("Stopped")
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except (KeyboardInterrupt, SystemExit):
+        log.info("BobChat stopped")
