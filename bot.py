@@ -505,8 +505,8 @@ async def welcome_set_cmd(message: Message, command: CommandObject):
     template = (command.args or "").strip()
     if not template:
         await message.reply(
-            "Укажи текст после команды. Пример:\\n"
-            "/welcome_set Привет, #имя! Рады тебя видеть в #чат ❤️\\n\\n"
+            "Укажи текст после команды. Пример:\n"
+            "/welcome_set Привет, #имя! Рады тебя видеть в #чат ❤️\n\n"
             "Переменные: #имя, #фамилия, #юзер, #id, #чат"
         )
         return
@@ -523,7 +523,7 @@ async def welcome_show_cmd(message: Message):
     if not template:
         await message.reply("Свой шаблон не задан. Сейчас используется стандартное приветствие.")
         return
-    await message.reply("<b>Текущий шаблон:</b>\\n" + esc(template))
+    await message.reply("<b>Текущий шаблон:</b>\n" + esc(template))
 
 
 @dp.message(Command("welcome_reset"))
