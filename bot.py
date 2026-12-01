@@ -52,6 +52,7 @@ flood_events = defaultdict(deque)
 last_messages = {}
 ai_last_call = defaultdict(float)
 chat_settings = defaultdict(lambda: {"antispam": True, "welcome": True, "ai": True})
+welcome_templates = {}  # chat_id -> custom welcome text; RAM only
 user_stats = defaultdict(lambda: {"xp": 0, "messages": 0, "wins": 0})
 quiz_games = {}
 guess_games = {}
@@ -276,6 +277,9 @@ async def help_cmd(message: Message):
         "/purge — удалить сообщения от сообщения-ответа до команды\n"
         "/lock /unlock — закрыть или открыть чат\n"
         "/antispam_on /antispam_off /welcome_on /welcome_off\n"
+        "/welcome_set текст — свой шаблон приветствия\n"
+        "/welcome_show /welcome_reset — показать или сбросить шаблон\n"
+        "Переменные: #имя #фамилия #юзер #id #чат\n"
         "/settings — настройки чата\n\n"
         "<b>🎮 Игры</b>\n"
         "/quiz — викторина с вариантами\n"
@@ -493,6 +497,55 @@ async def toggle_cmd(message: Message):
     value = cmd.endswith("_on")
     chat_settings[message.chat.id][key] = value
     await message.reply(f"✅ {key}: {'включён' if value else 'выключен'}")
+
+@dp.message(Command("welcome_set"))
+async def welcome_set_cmd(message: Message, command: CommandObject):
+    if not await require_admin(message):
+        return
+    template = (command.args or "").strip()
+    if not template:
+        await message.reply(
+            "Укажи текст после команды. Пример:\\n"
+            "/welcome_set Привет, #имя! Рады тебя видеть в #чат ❤️\\n\\n"
+            "Переменные: #имя, #фамилия, #юзер, #id, #чат"
+        )
+        return
+    if len(template) > 1000:
+        await message.reply("❌ Шаблон слишком длинный. Максимум — 1000 символов.")
+        return
+    welcome_templates[message.chat.id] = template
+    await message.reply("✅ Шаблон приветствия сохранён для этой группы.")
+
+
+@dp.message(Command("welcome_show"))
+async def welcome_show_cmd(message: Message):
+    template = welcome_templates.get(message.chat.id)
+    if not template:
+        await message.reply("Свой шаблон не задан. Сейчас используется стандартное приветствие.")
+        return
+    await message.reply("<b>Текущий шаблон:</b>\\n" + esc(template))
+
+
+@dp.message(Command("welcome_reset"))
+async def welcome_reset_cmd(message: Message):
+    if not await require_admin(message):
+        return
+    welcome_templates.pop(message.chat.id, None)
+    await message.reply("✅ Возвращено стандартное приветствие.")
+
+
+def render_welcome(template, member, chat_title):
+    values = {
+        "#имя": esc(member.first_name or "Участник"),
+        "#фамилия": esc(member.last_name or ""),
+        "#юзер": esc("@" + member.username if member.username else ""),
+        "#id": str(member.id),
+        "#чат": esc(chat_title or "наш чат"),
+    }
+    rendered = esc(template)
+    for token, value in values.items():
+        rendered = rendered.replace(token, value)
+    return rendered
 
 
 # ---------- Игры ----------
@@ -901,8 +954,13 @@ async def welcome_new_members(message: Message):
     if not chat_settings[message.chat.id]["welcome"]:
         return
     me = await bot.get_me()
+    template = welcome_templates.get(message.chat.id)
     for member in message.new_chat_members:
-        if member.id != me.id:
+        if member.id == me.id:
+            continue
+        if template:
+            await message.answer(render_welcome(template, member, message.chat.title))
+        else:
             await message.answer(f"👋 Добро пожаловать, {mention(member)}! Осваивайся и загляни в /help.")
 
 
