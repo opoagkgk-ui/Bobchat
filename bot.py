@@ -53,6 +53,7 @@ last_messages = {}
 ai_last_call = defaultdict(float)
 chat_settings = defaultdict(lambda: {"antispam": True, "welcome": True, "ai": True})
 welcome_templates = {}  # chat_id -> custom welcome text; RAM only
+chat_ranks = defaultdict(dict)  # Ранги пользователей отдельно для каждой группы; RAM only
 user_stats = defaultdict(lambda: {"xp": 0, "messages": 0, "wins": 0})
 quiz_games = {}
 guess_games = {}
@@ -184,9 +185,26 @@ async def is_admin(message, user_id=None):
         return False
 
 
-async def require_admin(message):
-    if not await is_admin(message):
-        await message.reply("⛔ Эта команда доступна только администраторам.")
+async def get_rank(chat_id, user_id):
+    try:
+        member = await bot.get_chat_member(chat_id, user_id)
+        if member.status == ChatMemberStatus.CREATOR:
+            return 5
+    except (TelegramBadRequest, TelegramForbiddenError):
+        pass
+    return chat_ranks[chat_id].get(user_id, 1)
+
+
+async def require_rank(message, minimum):
+    if not message.from_user:
+        await message.reply("⛔ Не удалось определить пользователя.")
+        return False
+    rank = await get_rank(message.chat.id, message.from_user.id)
+    if rank < minimum:
+        await message.reply(
+            f"⛔ Недостаточно прав BOBCHAT: нужен ранг {minimum}, "
+            f"у тебя ранг {rank}. Команда /myrank покажет твой ранг."
+        )
         return False
     return True
 
@@ -277,7 +295,7 @@ async def help_cmd(message: Message):
         "/purge — удалить сообщения от сообщения-ответа до команды\n"
         "/lock /unlock — закрыть или открыть чат\n"
         "/antispam_on /antispam_off /welcome_on /welcome_off\n"
-        "/welcome_set текст — свой шаблон приветствия\n"
+        "/myrank — показать свой ранг\n/rank 1–4 — назначить ранг (ответом на сообщение; только создатель группы)\n/rank_remove — сбросить ранг до 1\n/welcome_set текст — свой шаблон приветствия\n"
         "/welcome_show /welcome_reset — показать или сбросить шаблон\n"
         "Переменные: #имя #фамилия #юзер #id #чат\n"
         "/settings — настройки чата\n\n"
@@ -302,6 +320,86 @@ async def help_cmd(message: Message):
     )
 
 
+@dp.message(Command("myrank"))
+async def myrank_cmd(message: Message):
+    if not message.from_user or message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        await message.reply("Эта команда работает в группах.")
+        return
+    rank = await get_rank(message.chat.id, message.from_user.id)
+    labels = {1: "Участник", 2: "Младший модератор", 3: "Модератор", 4: "Старший модератор", 5: "Создатель группы"}
+    await message.reply(f"Твой ранг BOBCHAT: {rank} — {labels[rank]}.")
+
+
+@dp.message(Command("rank"))
+async def rank_cmd(message: Message, command: CommandObject):
+    if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        await message.reply("Ранги можно назначать только внутри группы.")
+        return
+    if not message.from_user or await get_rank(message.chat.id, message.from_user.id) != 5:
+        await message.reply("⛔ Назначать ранги может только создатель этой группы.")
+        return
+    target_id = None
+    raw = (command.args or "").strip()
+    if message.reply_to_message and message.reply_to_message.from_user:
+        target_id = message.reply_to_message.from_user.id
+        parts = raw.split()
+    else:
+        parts = raw.split()
+        if len(parts) >= 2 and re.fullmatch(r"-?\\d+", parts[0]):
+            target_id = int(parts.pop(0))
+    if target_id is None or len(parts) != 1 or not parts[0].isdigit():
+        await message.reply("Использование: ответь на сообщение командой /rank 2 или напиши /rank ID 2. Ранг 1–4.")
+        return
+    new_rank = int(parts[0])
+    if not 1 <= new_rank <= 4:
+        await message.reply("Можно назначить только ранги 1–4. Ранг 5 принадлежит создателю группы.")
+        return
+    if target_id == message.from_user.id:
+        await message.reply("Свой ранг создателя изменить нельзя.")
+        return
+    try:
+        target = await bot.get_chat_member(message.chat.id, target_id)
+    except (TelegramBadRequest, TelegramForbiddenError):
+        await message.reply("Не удалось найти участника этой группы.")
+        return
+    if target.status == ChatMemberStatus.CREATOR:
+        await message.reply("Ранг создателя группы нельзя изменить.")
+        return
+    chat_ranks[message.chat.id][target_id] = new_rank
+    await message.reply(f"✅ Участнику <code>{target_id}</code> назначен ранг {new_rank}.")
+
+
+@dp.message(Command("rank_remove"))
+async def rank_remove_cmd(message: Message, command: CommandObject):
+    if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        await message.reply("Ранги можно снимать только внутри группы.")
+        return
+    if not message.from_user or await get_rank(message.chat.id, message.from_user.id) != 5:
+        await message.reply("⛔ Снимать ранги может только создатель этой группы.")
+        return
+    raw = (command.args or "").strip()
+    if message.reply_to_message and message.reply_to_message.from_user:
+        target_id = message.reply_to_message.from_user.id
+    elif re.fullmatch(r"-?\\d+", raw):
+        target_id = int(raw)
+    else:
+        await message.reply("Ответь на сообщение участника командой /rank_remove или укажи его ID.")
+        return
+    if target_id == message.from_user.id:
+        await message.reply("Ранг создателя группы нельзя снять.")
+        return
+    try:
+        target = await bot.get_chat_member(message.chat.id, target_id)
+    except (TelegramBadRequest, TelegramForbiddenError):
+        await message.reply("Не удалось найти участника этой группы.")
+        return
+    if target.status == ChatMemberStatus.CREATOR:
+        await message.reply("Ранг создателя группы нельзя снять.")
+        return
+    chat_ranks[message.chat.id].pop(target_id, None)
+    await message.reply(f"✅ Ранг участника <code>{target_id}</code> сброшен до 1.")
+
+
 @dp.message(Command("settings"))
 async def settings_cmd(message: Message):
     s = chat_settings[message.chat.id]
@@ -317,7 +415,7 @@ async def settings_cmd(message: Message):
 
 @dp.message(Command("warn"))
 async def warn_cmd(message: Message, command: CommandObject):
-    if not await require_admin(message):
+    if not await require_rank(message, 3):
         return
     uid, reason = await resolve_target(message, command.args)
     if uid is None:
@@ -353,7 +451,7 @@ async def warns_cmd(message: Message, command: CommandObject):
 
 @dp.message(Command("unwarn"))
 async def unwarn_cmd(message: Message, command: CommandObject):
-    if not await require_admin(message):
+    if not await require_rank(message, 3):
         return
     uid, _ = await resolve_target(message, command.args)
     if uid is None:
@@ -365,7 +463,7 @@ async def unwarn_cmd(message: Message, command: CommandObject):
 
 @dp.message(Command("mute"))
 async def mute_cmd(message: Message, command: CommandObject):
-    if not await require_admin(message):
+    if not await require_rank(message, 2):
         return
     uid, rest = await resolve_target(message, command.args)
     if uid is None:
@@ -387,7 +485,7 @@ async def mute_cmd(message: Message, command: CommandObject):
 
 @dp.message(Command("unmute"))
 async def unmute_cmd(message: Message, command: CommandObject):
-    if not await require_admin(message):
+    if not await require_rank(message, 2):
         return
     uid, _ = await resolve_target(message, command.args)
     if uid is None:
@@ -409,7 +507,7 @@ async def unmute_cmd(message: Message, command: CommandObject):
 
 @dp.message(Command("ban", "kick"))
 async def ban_kick_cmd(message: Message, command: CommandObject):
-    if not await require_admin(message):
+    if not await require_rank(message, 4):
         return
     uid, _ = await resolve_target(message, command.args)
     if uid is None:
@@ -427,7 +525,7 @@ async def ban_kick_cmd(message: Message, command: CommandObject):
 
 @dp.message(Command("unban"))
 async def unban_cmd(message: Message, command: CommandObject):
-    if not await require_admin(message):
+    if not await require_rank(message, 4):
         return
     raw = (command.args or "").strip()
     if not re.fullmatch(r"-?\d+", raw):
@@ -442,7 +540,7 @@ async def unban_cmd(message: Message, command: CommandObject):
 
 @dp.message(Command("lock"))
 async def lock_cmd(message: Message):
-    if not await require_admin(message):
+    if not await require_rank(message, 4):
         return
     try:
         await bot.set_chat_permissions(message.chat.id, ChatPermissions(can_send_messages=False))
@@ -453,7 +551,7 @@ async def lock_cmd(message: Message):
 
 @dp.message(Command("unlock"))
 async def unlock_cmd(message: Message):
-    if not await require_admin(message):
+    if not await require_rank(message, 4):
         return
     try:
         await bot.set_chat_permissions(
@@ -472,7 +570,7 @@ async def unlock_cmd(message: Message):
 
 @dp.message(Command("purge"))
 async def purge_cmd(message: Message):
-    if not await require_admin(message):
+    if not await require_rank(message, 4):
         return
     if not message.reply_to_message:
         await message.reply("Ответь на сообщение, с которого начать удаление.")
@@ -490,7 +588,7 @@ async def purge_cmd(message: Message):
 
 @dp.message(Command("antispam_on", "antispam_off", "welcome_on", "welcome_off"))
 async def toggle_cmd(message: Message):
-    if not await require_admin(message):
+    if not await require_rank(message, 3):
         return
     cmd = message.text.split()[0].split("@")[0].lstrip("/").lower()
     key = "antispam" if cmd.startswith("antispam") else "welcome"
@@ -500,7 +598,7 @@ async def toggle_cmd(message: Message):
 
 @dp.message(Command("welcome_set"))
 async def welcome_set_cmd(message: Message, command: CommandObject):
-    if not await require_admin(message):
+    if not await require_rank(message, 3):
         return
     template = (command.args or "").strip()
     if not template:
@@ -528,7 +626,7 @@ async def welcome_show_cmd(message: Message):
 
 @dp.message(Command("welcome_reset"))
 async def welcome_reset_cmd(message: Message):
-    if not await require_admin(message):
+    if not await require_rank(message, 3):
         return
     welcome_templates.pop(message.chat.id, None)
     await message.reply("✅ Возвращено стандартное приветствие.")
