@@ -201,7 +201,7 @@ async def resolve_target(message, args=""):
 
 
 def parse_duration(raw):
-    match = re.match(r"^(\\d+)([smhd])?$", (raw or "").strip().lower())
+    match = re.match(r"^(\d+)([smhd])?$", (raw or "").strip().lower())
     if not match:
         return 600, (raw or "").strip()
     amount = int(match.group(1))
