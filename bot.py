@@ -288,7 +288,7 @@ async def start_cmd(message: Message):
 @dp.message(Command("help", "commands"))
 async def help_cmd(message: Message):
     await message.answer(
-        "<b>🛡 Модерация (админы)</b>\n"
+        "<b>🛡 Ранги BOBCHAT</b>\n"
         "/warn /warns /unwarn — предупреждения\n"
         "/mute 10m причина /unmute — мут (s/m/h/d)\n"
         "/ban /unban ID /kick — блокировка и исключение\n"
@@ -345,7 +345,7 @@ async def rank_cmd(message: Message, command: CommandObject):
         parts = raw.split()
     else:
         parts = raw.split()
-        if len(parts) >= 2 and re.fullmatch(r"-?\\d+", parts[0]):
+        if len(parts) >= 2 and re.fullmatch(r"-?\d+", parts[0]):
             target_id = int(parts.pop(0))
     if target_id is None or len(parts) != 1 or not parts[0].isdigit():
         await message.reply("Использование: ответь на сообщение командой /rank 2 или напиши /rank ID 2. Ранг 1–4.")
@@ -380,7 +380,7 @@ async def rank_remove_cmd(message: Message, command: CommandObject):
     raw = (command.args or "").strip()
     if message.reply_to_message and message.reply_to_message.from_user:
         target_id = message.reply_to_message.from_user.id
-    elif re.fullmatch(r"-?\\d+", raw):
+    elif re.fullmatch(r"-?\d+", raw):
         target_id = int(raw)
     else:
         await message.reply("Ответь на сообщение участника командой /rank_remove или укажи его ID.")
@@ -439,6 +439,8 @@ async def warn_cmd(message: Message, command: CommandObject):
 
 @dp.message(Command("warns"))
 async def warns_cmd(message: Message, command: CommandObject):
+    if not await require_rank(message, 3):
+        return
     uid, _ = await resolve_target(message, command.args)
     if uid is None:
         return
