@@ -348,8 +348,8 @@ async def help_cmd(message: Message):
         "/fact /animal /profile /top — факты, животные, профиль и рейтинг\n"
         "Также работают фразы «мой факт», «моё животное» и «Бобчат, ...».\n\n"
         "<b>🎵 Музыка</b>\n"
-        ".music название — поиск трека на YouTube и SoundCloud; выбери результат кнопкой.\n"
-        ".music ссылка — поиск трека по ссылке на музыкальный сервис.\n\n"
+        "/music название — поиск трека на YouTube и SoundCloud; выбери результат кнопкой.\n"
+        "/music ссылка — поиск трека по ссылке на музыкальный сервис.\n\n"
         "<b>🤖 ИИ</b>\n"
         "/ai вопрос — спросить ИИ; можно ответить на сообщение бота.\n\n"
         "🤝 Бот создан при поддержке — @bobmod_robot"
@@ -1289,13 +1289,13 @@ def _music_audio_metadata(raw):
     return {"performer": "BOBCHAT", "title": (title_text or "Аудио")[:64]}
 
 
-@dp.message(F.text.regexp(r"^\.music(\s+.*)?$", flags=re.S | re.I))
-async def music_cmd(message: Message):
-    query = (message.text or "")[6:].strip()[:120]
+@dp.message(Command("music"))
+async def music_cmd(message: Message, command: CommandObject):
+    query = (command.args or "").strip()[:120]
     if not query and message.reply_to_message:
         query = (message.reply_to_message.text or message.reply_to_message.caption or "").strip()[:200]
     if not query:
-        await message.reply("⚠️ Напиши название или ссылку: <code>.music Кино Группа крови</code>")
+        await message.reply("⚠️ Напиши название или ссылку: <code>/music Кино Группа крови</code>")
         return
     if not YTDLP_OK:
         await message.reply("⚠️ Поиск музыки сейчас недоступен: не установлен yt-dlp.")
@@ -1315,7 +1315,7 @@ async def music_cmd(message: Message):
         if not query:
             await status.edit_text(
                 "⚠️ Не смог определить трек по ссылке. "
-                "Напиши название: <code>.music исполнитель трек</code>"
+                "Напиши название: <code>/music исполнитель трек</code>"
             )
             return
     status = await message.reply(f"🔎 <i>Ищу «{esc(query)}» на YouTube и SoundCloud…</i>")
@@ -1365,7 +1365,7 @@ async def music_callback(call: CallbackQuery):
         return
     item = music_pending.get(token)
     if not item:
-        await call.answer("Список устарел — найди заново через .music", show_alert=True)
+        await call.answer("Список устарел — найди заново через /music", show_alert=True)
         return
     if not call.message or call.message.chat.id != item["chat"]:
         await call.answer()
