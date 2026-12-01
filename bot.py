@@ -4,6 +4,8 @@ import logging
 import os
 import random
 import re
+import shutil
+import tempfile
 import time
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
@@ -16,9 +18,39 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
     Message, CallbackQuery, ChatPermissions, InlineKeyboardMarkup,
-    InlineKeyboardButton,
+    InlineKeyboardButton, FSInputFile,
 )
 from dotenv import load_dotenv
+
+try:
+    import yt_dlp
+    YTDLP_OK = True
+except ImportError:
+    yt_dlp = None
+    YTDLP_OK = False
+
+
+def ensure_ffmpeg():
+    if shutil.which("ffmpeg"):
+        return
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ffbin")
+        os.makedirs(folder, exist_ok=True)
+        link = os.path.join(folder, "ffmpeg")
+        if not os.path.exists(link):
+            try:
+                os.symlink(exe, link)
+            except OSError:
+                shutil.copy(exe, link)
+        os.chmod(exe, 0o755)
+        os.environ["PATH"] = folder + os.pathsep + os.environ.get("PATH", "")
+    except Exception as exc:
+        logging.getLogger("bobchat").warning("ffmpeg unavailable: %s", exc)
+
+
+ensure_ffmpeg()
 
 load_dotenv()
 logging.basicConfig(
@@ -315,6 +347,9 @@ async def help_cmd(message: Message):
         "/roast — шуточная прожарка; /compliment — комплимент\n"
         "/fact /animal /profile /top — факты, животные, профиль и рейтинг\n"
         "Также работают фразы «мой факт», «моё животное» и «Бобчат, ...».\n\n"
+        "<b>🎵 Музыка</b>\n"
+        ".music название — поиск трека на YouTube и SoundCloud; выбери результат кнопкой.\n"
+        ".music ссылка — поиск трека по ссылке на музыкальный сервис.\n\n"
         "<b>🤖 ИИ</b>\n"
         "/ai вопрос — спросить ИИ; можно ответить на сообщение бота.\n\n"
         "🤝 Бот создан при поддержке — @bobmod_robot"
@@ -1046,6 +1081,359 @@ async def ai_cmd(message: Message, command: CommandObject):
     if not prompt and message.reply_to_message:
         prompt = message.reply_to_message.text or message.reply_to_message.caption or ""
     await run_ai(message, prompt)
+
+
+
+# ---------- .music: поиск и отправка аудио ----------
+MUSIC_MAX_MB = 45
+MUSIC_MAX_DURATION = 15 * 60
+MUSIC_LINK_RE = re.compile(
+    r"https?://(?:open\.spotify\.com|music\.apple\.com|music\.yandex\.\w+|"
+    r"(?:www\.)?deezer\.com|link\.deezer\.com|vk\.com/audio|zvuk\.com)\S*",
+    re.I,
+)
+music_pending = {}  # token -> результаты поиска и состояние загрузки
+
+
+def _fmt_music_duration(seconds):
+    try:
+        seconds = int(seconds)
+    except (TypeError, ValueError):
+        return ""
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
+async def _music_link_query(url):
+    """Пытается получить название трека из ссылки на музыкальный сервис."""
+    async with httpx.AsyncClient(
+        timeout=15,
+        follow_redirects=True,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; TelegramBot)"},
+    ) as client:
+        embed_title = None
+        if "spotify.com" in url:
+            try:
+                response = await client.get(
+                    "https://open.spotify.com/oembed", params={"url": url}
+                )
+                embed_title = response.json().get("title")
+            except Exception:
+                pass
+        response = await client.get(url)
+        response.raise_for_status()
+        page = response.text
+
+    def meta(name):
+        pattern = (
+            r'<meta[^>]+(?:property|name)=["\']'
+            + re.escape(name)
+            + r'["\'][^>]+content=["\']([^"\']+)'
+        )
+        match = re.search(pattern, page, re.I)
+        return html.unescape(match.group(1)).strip() if match else ""
+
+    title = meta("og:title") or embed_title or ""
+    description = meta("og:description")
+    artist = meta("music:musician_description") or ""
+    if not artist and description and "spotify" in url:
+        artist = description.split("·")[0].strip()
+    query = (
+        f"{artist} {title}".strip()
+        if artist and artist.lower() not in title.lower()
+        else title
+    )
+    query = re.sub(
+        r"\s*[-|–]\s*(Spotify|Apple Music|Яндекс Музыка|Deezer|Звук).*$",
+        "",
+        query,
+        flags=re.I,
+    )
+    return query[:120]
+
+
+def _music_search_platform(prefix, query, count, tag):
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "socket_timeout": 20,
+    }
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(f"{prefix}{count}:{query}", download=False)
+    except Exception as exc:
+        log.warning("Music search %s failed: %s", prefix, exc)
+        return []
+    results = []
+    for entry in info.get("entries") or []:
+        duration = int(entry.get("duration") or 0)
+        url = entry.get("url") or entry.get("webpage_url")
+        if prefix == "ytsearch" and entry.get("id"):
+            url = f"https://www.youtube.com/watch?v={entry['id']}"
+        if not url or (duration and duration > MUSIC_MAX_DURATION):
+            continue
+        title = entry.get("title") or "Без названия"
+        uploader = entry.get("uploader") or ""
+        if tag == "☁️" and uploader and uploader.lower() not in title.lower():
+            title = f"{uploader} — {title}"
+        results.append((url, title, duration, tag))
+    return results
+
+
+def _music_search(query):
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        youtube_future = executor.submit(
+            _music_search_platform, "ytsearch", query, 8, "▶️"
+        )
+        soundcloud_future = executor.submit(
+            _music_search_platform, "scsearch", query, 6, "☁️"
+        )
+        youtube = youtube_future.result()
+        soundcloud = soundcloud_future.result()
+
+    results, seen = [], set()
+    for index in range(max(len(youtube), len(soundcloud))):
+        for source in (youtube, soundcloud):
+            if index < len(source):
+                item = source[index]
+                key = re.sub(r"\W+", "", item[1].lower())[:40]
+                if key not in seen:
+                    seen.add(key)
+                    results.append(item)
+    return results[:10]
+
+
+def _music_results_text(query, items):
+    lines = [f"🎵 <b>Результаты по запросу:</b> {esc(query)}\n"]
+    for index, (_, title, duration, tag) in enumerate(items, 1):
+        formatted = _fmt_music_duration(duration)
+        lines.append(
+            f"<b>{index}.</b> {tag} {esc(title[:70])}"
+            + (f"  <i>{formatted}</i>" if formatted else "")
+        )
+    lines.append(
+        "\n▶️ YouTube · ☁️ SoundCloud\n"
+        "<i>Нажми на номер — выбранный трек скачается и придёт сюда.</i>"
+    )
+    return "\n".join(lines)
+
+
+def _music_keyboard(token, count):
+    buttons = [
+        InlineKeyboardButton(
+            text=str(index),
+            callback_data=f"mus:{token}:{index - 1}",
+        )
+        for index in range(1, count + 1)
+    ]
+    rows = [buttons[index:index + 5] for index in range(0, len(buttons), 5)]
+    rows.append([
+        InlineKeyboardButton(text="✖️ Закрыть", callback_data=f"mus:{token}:x")
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _music_download(url, outdir):
+    has_ffmpeg = bool(shutil.which("ffmpeg"))
+    options = {
+        "outtmpl": os.path.join(outdir, "%(id)s.%(ext)s"),
+        "format": "bestaudio[ext=m4a]/bestaudio/best",
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "max_filesize": MUSIC_MAX_MB * 1024 * 1024,
+        "retries": 2,
+        "socket_timeout": 30,
+    }
+    if has_ffmpeg:
+        options["postprocessors"] = [{
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": "mp3",
+            "preferredquality": "192",
+        }]
+    with yt_dlp.YoutubeDL(options) as ydl:
+        info = ydl.extract_info(url, download=True)
+        filepath = ydl.prepare_filename(info)
+        if has_ffmpeg:
+            filepath = os.path.splitext(filepath)[0] + ".mp3"
+        artist = info.get("artist") or info.get("creator")
+        track = info.get("track")
+        if artist and track:
+            title = f"{artist.split(',')[0]} - {track}"
+        else:
+            title = info.get("title") or "Аудио"
+            uploader = (info.get("uploader") or "").replace(" - Topic", "")
+            if uploader and not re.search(r" [-—–|] ", title) and "youtube" not in uploader.lower():
+                title = f"{uploader} - {title}"
+        return filepath, title
+
+
+def _music_audio_metadata(raw):
+    title_text = re.sub(
+        r"\s*[\(\[](?:official|lyric|audio|video|клип|премьера|mv|hd|4k)[^\)\]]*[\)\]]",
+        "",
+        raw or "",
+        flags=re.I,
+    ).strip()
+    for separator in (" - ", " — ", " – ", " | "):
+        if separator in title_text:
+            artist, track = title_text.split(separator, 1)
+            return {
+                "performer": artist.strip()[:64],
+                "title": track.strip()[:64],
+            }
+    return {"performer": "BOBCHAT", "title": (title_text or "Аудио")[:64]}
+
+
+@dp.message(F.text.regexp(r"^\.music(\s+.*)?$", flags=re.S | re.I))
+async def music_cmd(message: Message):
+    query = (message.text or "")[6:].strip()[:120]
+    if not query and message.reply_to_message:
+        query = (message.reply_to_message.text or message.reply_to_message.caption or "").strip()[:200]
+    if not query:
+        await message.reply("⚠️ Напиши название или ссылку: <code>.music Кино Группа крови</code>")
+        return
+    if not YTDLP_OK:
+        await message.reply("⚠️ Поиск музыки сейчас недоступен: не установлен yt-dlp.")
+        return
+
+    link_match = MUSIC_LINK_RE.search(query)
+    if not link_match and message.reply_to_message:
+        reply_text = message.reply_to_message.text or message.reply_to_message.caption or ""
+        link_match = MUSIC_LINK_RE.search(reply_text)
+    if link_match:
+        status = await message.reply("🔗 <i>Определяю трек по ссылке…</i>")
+        try:
+            query = await _music_link_query(link_match.group(0))
+        except Exception as exc:
+            log.warning("Music link parsing failed: %s", exc)
+            query = ""
+        if not query:
+            await status.edit_text(
+                "⚠️ Не смог определить трек по ссылке. "
+                "Напиши название: <code>.music исполнитель трек</code>"
+            )
+            return
+    status = await message.reply(f"🔎 <i>Ищу «{esc(query)}» на YouTube и SoundCloud…</i>")
+    try:
+        items = await asyncio.get_running_loop().run_in_executor(
+            None, _music_search, query
+        )
+    except Exception:
+        log.exception("Music search failed")
+        items = []
+    if not items:
+        await status.edit_text(f"😕 Ничего не нашёл по запросу «{esc(query)}».")
+        return
+
+    now = time.time()
+    for old_token in [
+        token for token, value in music_pending.items()
+        if now - value["ts"] > 3600
+    ]:
+        music_pending.pop(old_token, None)
+    token = f"{random.getrandbits(40):010x}"
+    music_pending[token] = {
+        "owner": message.from_user.id if message.from_user else 0,
+        "chat": message.chat.id,
+        "items": items,
+        "ts": now,
+        "busy": False,
+        "query": query,
+    }
+    try:
+        await status.edit_text(
+            _music_results_text(query, items),
+            reply_markup=_music_keyboard(token, len(items)),
+        )
+    except Exception:
+        music_pending.pop(token, None)
+        log.exception("Could not display music search results")
+        await status.edit_text("⚠️ Не удалось показать список. Попробуй ещё раз.")
+
+
+@dp.callback_query(F.data.startswith("mus:"))
+async def music_callback(call: CallbackQuery):
+    try:
+        _, token, selected = call.data.split(":")
+    except ValueError:
+        await call.answer()
+        return
+    item = music_pending.get(token)
+    if not item:
+        await call.answer("Список устарел — найди заново через .music", show_alert=True)
+        return
+    if not call.message or call.message.chat.id != item["chat"]:
+        await call.answer()
+        return
+    if item["busy"]:
+        await call.answer("Уже скачиваю…")
+        return
+    if selected == "x":
+        music_pending.pop(token, None)
+        try:
+            await call.message.delete()
+        except Exception:
+            pass
+        await call.answer()
+        return
+    try:
+        url, title, _, _ = item["items"][int(selected)]
+    except (ValueError, IndexError):
+        await call.answer()
+        return
+
+    item["busy"] = True
+    await call.answer(f"⏳ Скачиваю: {title[:50]}")
+    try:
+        await call.message.edit_text(f"⏳ <i>Скачиваю «{esc(title[:70])}»…</i>")
+    except Exception:
+        pass
+
+    temp_dir = tempfile.mkdtemp(prefix="bobchat_music_")
+    try:
+        filepath, final_title = await asyncio.get_running_loop().run_in_executor(
+            None, _music_download, url, temp_dir
+        )
+        if not os.path.isfile(filepath):
+            raise RuntimeError("Загруженный файл не найден")
+        size_mb = os.path.getsize(filepath) / (1024 * 1024)
+        if size_mb > MUSIC_MAX_MB:
+            raise RuntimeError(f"Файл слишком большой ({size_mb:.1f} МБ)")
+        audio_file = FSInputFile(filepath)
+        caption = f"🎵 <b>{esc(final_title) or 'Аудио'}</b>"
+        extension = os.path.splitext(filepath)[1].lower()
+        if extension in (".mp3", ".m4a"):
+            await call.message.answer_audio(
+                audio_file,
+                caption=caption,
+                **_music_audio_metadata(final_title),
+            )
+        else:
+            await call.message.answer_document(audio_file, caption=caption)
+        music_pending.pop(token, None)
+        try:
+            await call.message.delete()
+        except Exception:
+            pass
+    except Exception as exc:
+        log.exception("Music download failed")
+        try:
+            await call.message.edit_text(
+                _music_results_text(item["query"], item["items"])
+                + f"\n\n⚠️ Не удалось скачать: <code>{esc(str(exc)[:150])}</code>",
+                reply_markup=_music_keyboard(token, len(item["items"])),
+            )
+        except Exception:
+            pass
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        item["busy"] = False
+
 
 
 # ---------- Приветствия, антифлуд, триггеры и ИИ по ответу ----------
