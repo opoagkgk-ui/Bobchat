@@ -832,6 +832,8 @@ QUIZ_TOPICS = ["история", "география", "физика", "хими
                "философия", "игры и киберспорт"]
 quiz_recent = defaultdict(lambda: deque(maxlen=40))   # chat_id -> последние вопросы, чтобы не повторялись
 QUIZ_XP = 30
+QUIZ_COOLDOWN = 15          # секунд между запусками /quiz в одном чате
+quiz_last_start = {}
 
 
 async def generate_quiz(chat_id, topic=""):
@@ -873,6 +875,11 @@ async def generate_quiz(chat_id, topic=""):
 @dp.message(Command("quiz"))
 async def quiz_cmd(message: Message, command: CommandObject):
     chat_id = message.chat.id
+    remain = QUIZ_COOLDOWN - (time.monotonic() - quiz_last_start.get(chat_id, -1e9))
+    if remain > 0:
+        await message.reply(f"Следующую викторину можно запустить через {int(remain) + 1} сек.")
+        return
+    quiz_last_start[chat_id] = time.monotonic()
     topic = (command.args or "").strip()
     status = await message.reply("Придумываю вопрос…")
     generated = await generate_quiz(chat_id, topic)
