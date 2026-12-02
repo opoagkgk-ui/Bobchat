@@ -1637,6 +1637,9 @@ def _spam_word_ids(key, message, now):
     if re.search(r"(.)\1{%d,}" % (SPAM_CHAR_RUN - 1), text.replace(" ", "")) and re.search(r"[a-zа-я]", text):
         return [message.message_id]
     words = re.findall(r"[a-zа-я0-9]+", text)
+    for w in set(words):
+        if words.count(w) >= 3:          # одно и то же слово 3+ раза в одном сообщении
+            return [message.message_id]
     dq = spam_words[key]
     while dq and now - dq[0][0] > SPAM_WORD_WINDOW:
         dq.popleft()
