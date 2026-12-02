@@ -260,30 +260,123 @@ def parse_duration(raw):
     return min(max(amount * multiplier, 30), 366 * 86400), ""
 
 
-async def ai_answer(prompt, user_name):
-    if not GROQ_API_KEY:
-        return "ИИ пока не настроен. Добавь GROQ_API_KEY в переменные окружения."
-    payload = {
-        "model": GROQ_MODEL,
-        "messages": [
-            {"role": "system", "content": (
-                "Ты BobChat — дружелюбный помощник группового Telegram-чата. "
-                "Отвечай по-русски, естественно, с юмором по ситуации и без официоза. "
-                "Обычно отвечай кратко. Не выдумывай факты; если не знаешь — скажи."
-            )},
-            {"role": "user", "content": f"Сообщение от {user_name}: {prompt[:MAX_AI_CHARS]}"},
-        ],
-        "temperature": 0.8,
-        "max_tokens": 900,
-    }
-    async with httpx.AsyncClient(timeout=45) as client:
-        response = await client.post(
-            f"{GROQ_BASE_URL}/chat/completions",
-            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-            json=payload,
-        )
+# ---------- Память разговора ----------
+import sqlite3
+import threading
+
+MEMORY_DB = os.getenv("BOBCHAT_DB", "bobchat_memory.db")
+MEMORY_CONTEXT_CHARS = 14000     # сколько последних сообщений чата передаём ИИ дословно
+MEMORY_SUMMARY_EVERY = 120       # после стольких «вышедших из окна» сообщений обновляем краткую выжимку
+_mem_lock = threading.Lock()
+_mem = sqlite3.connect(MEMORY_DB, check_same_thread=False)
+_mem.execute("PRAGMA journal_mode=WAL")
+_mem.execute("CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, "
+             "user_id INTEGER, name TEXT, text TEXT, ts INTEGER)")
+_mem.execute("CREATE INDEX IF NOT EXISTS idx_msg_chat ON messages(chat_id, id)")
+_mem.execute("CREATE TABLE IF NOT EXISTS summaries(chat_id INTEGER PRIMARY KEY, upto_id INTEGER, text TEXT)")
+_mem.commit()
+EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D\u2190-\u21FF]+")
+
+
+def remember(chat_id, user_id, name, text):
+    text = (text or "").strip()
+    if not text:
+        return
+    with _mem_lock:
+        _mem.execute("INSERT INTO messages(chat_id,user_id,name,text,ts) VALUES(?,?,?,?,?)",
+                     (chat_id, user_id, (name or "Участник")[:60], text[:4000], int(time.time())))
+        _mem.commit()
+
+
+def _recent_window(chat_id):
+    """Последние сообщения чата, влезающие в MEMORY_CONTEXT_CHARS. Возвращает (первый id окна, строки)."""
+    with _mem_lock:
+        rows = _mem.execute("SELECT id,name,text FROM messages WHERE chat_id=? ORDER BY id DESC LIMIT 600",
+                            (chat_id,)).fetchall()
+    out, total = [], 0
+    for rid, name, text in rows:
+        line = f"{name}: {text}"
+        total += len(line) + 1
+        if total > MEMORY_CONTEXT_CHARS:
+            break
+        out.append((rid, line))
+    out.reverse()
+    return (out[0][0] if out else 0), [l for _, l in out]
+
+
+async def _maybe_update_summary(chat_id, window_start):
+    """Всё, что старше окна, сжимается в краткую выжимку, чтобы бот помнил чат целиком."""
+    with _mem_lock:
+        row = _mem.execute("SELECT upto_id,text FROM summaries WHERE chat_id=?", (chat_id,)).fetchone()
+        upto, old = (row or (0, ""))
+        fresh = _mem.execute("SELECT name,text FROM messages WHERE chat_id=? AND id>? AND id<? ORDER BY id LIMIT 400",
+                             (chat_id, upto, window_start)).fetchall()
+        last_id = _mem.execute("SELECT MAX(id) FROM messages WHERE chat_id=? AND id<?", (chat_id, window_start)).fetchone()[0]
+    if len(fresh) < MEMORY_SUMMARY_EVERY or not last_id:
+        return
+    chunk = "\n".join(f"{n}: {t}" for n, t in fresh)[:12000]
+    prompt = ("Ниже прежняя выжимка беседы и новые сообщения. Обнови выжимку: кто есть кто, о чём говорили, "
+              "о чём договорились, важные факты и шутки участников. Пиши связным текстом до 1500 знаков, без эмодзи.\n\n"
+              f"Прежняя выжимка:\n{old or '(пусто)'}\n\nНовые сообщения:\n{chunk}")
+    try:
+        text = await _groq([{"role": "user", "content": prompt}], temperature=0.3, max_tokens=700)
+    except Exception:
+        log.exception("Summary update failed")
+        return
+    with _mem_lock:
+        _mem.execute("INSERT INTO summaries(chat_id,upto_id,text) VALUES(?,?,?) "
+                     "ON CONFLICT(chat_id) DO UPDATE SET upto_id=excluded.upto_id, text=excluded.text",
+                     (chat_id, last_id, text))
+        _mem.commit()
+
+
+async def _groq(messages, temperature=0.6, max_tokens=900):
+    payload = {"model": GROQ_MODEL, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
+    async with httpx.AsyncClient(timeout=60) as client:
+        response = await client.post(f"{GROQ_BASE_URL}/chat/completions",
+                                     headers={"Authorization": f"Bearer {GROQ_API_KEY}"}, json=payload)
         response.raise_for_status()
         return response.json()["choices"][0]["message"]["content"].strip()
+
+
+AI_SYSTEM_PROMPT = (
+    "Ты BobChat, участник группового чата в Telegram. Говори спокойно и по-человечески, как обычный "
+    "рассудительный собеседник, а не как служба поддержки и не как энтузиаст-аниматор.\n"
+    "Правила стиля:\n"
+    "— Пиши по-русски, простыми живыми фразами. Не официальным языком, без канцелярита и без пафоса.\n"
+    "— Не используй эмодзи и смайлики вообще, а также восклицательные знаки без особой нужды.\n"
+    "— Не будь гиперактивным: без бурных реакций, лести, шуток ради шуток и фраз вроде «Отличный вопрос!». "
+    "Лёгкая ирония допустима, если она уместна.\n"
+    "— Отвечай коротко, по делу, обычно в одну-три фразы. Длиннее только если об этом просят или тема сложная.\n"
+    "— Не начинай ответ с приветствия и не заканчивай предложением помощи.\n"
+    "— Не придумывай факты. Если не знаешь или не уверен, скажи об этом прямо.\n"
+    "— Не используй markdown-разметку: ни звёздочек, ни заголовков, ни списков, если это не нужно.\n"
+    "Память: ниже дана переписка чата и, возможно, краткая выжимка более ранней беседы. Пользуйся ими как "
+    "собственной памятью: помни, кто что говорил, о чём договорились, как зовут людей. Обращайся к человеку "
+    "по имени только когда это естественно. Не пересказывай историю без нужды и не говори, что у тебя есть "
+    "журнал сообщений."
+)
+
+
+async def ai_answer(prompt, user_name, chat_id=None):
+    if not GROQ_API_KEY:
+        return "ИИ пока не настроен. Добавь GROQ_API_KEY в переменные окружения."
+    system = AI_SYSTEM_PROMPT
+    if chat_id is not None:
+        window_start, lines = _recent_window(chat_id)
+        await _maybe_update_summary(chat_id, window_start)
+        with _mem_lock:
+            row = _mem.execute("SELECT text FROM summaries WHERE chat_id=?", (chat_id,)).fetchone()
+        if row and row[0]:
+            system += f"\n\nКраткая выжимка более ранней беседы:\n{row[0]}"
+        if lines:
+            system += "\n\nПоследние сообщения чата (от старых к новым):\n" + "\n".join(lines)
+    text = await _groq([
+        {"role": "system", "content": system},
+        {"role": "user", "content": f"{user_name} обращается к тебе: {prompt[:MAX_AI_CHARS]}"},
+    ])
+    text = EMOJI_RE.sub("", text).replace("**", "").strip()
+    return text or "Не знаю, что сказать."
 
 
 async def run_ai(message, prompt):
@@ -293,19 +386,22 @@ async def run_ai(message, prompt):
     uid = message.from_user.id if message.from_user else 0
     remain = AI_COOLDOWN - (time.monotonic() - ai_last_call[uid])
     if remain > 0:
-        await message.reply(f"⏳ Подожди ещё {remain:.1f} сек.")
+        await message.reply(f"Подожди ещё {remain:.1f} сек.")
         return
     ai_last_call[uid] = time.monotonic()
-    status = await message.reply("🤖 Сейчас подумаю…")
+    status = await message.reply("Думаю…")
     try:
-        answer = await ai_answer(prompt, display_name(message.from_user))
+        if (message.text or "").startswith("/"):
+            remember(message.chat.id, uid, display_name(message.from_user), prompt)
+        answer = await ai_answer(prompt, display_name(message.from_user), message.chat.id)
+        remember(message.chat.id, 0, "BobChat", answer[:3900])
         await status.edit_text(esc(answer[:3900]))
     except httpx.HTTPStatusError as exc:
         log.warning("AI API returned %s", exc.response.status_code)
-        await status.edit_text("⚠️ ИИ временно недоступен. Попробуй чуть позже.")
+        await status.edit_text("ИИ временно недоступен. Попробуй чуть позже.")
     except Exception:
         log.exception("AI request failed")
-        await status.edit_text("⚠️ Не получилось получить ответ. Попробуй позже.")
+        await status.edit_text("Не получилось получить ответ. Попробуй позже.")
 
 
 @dp.message(Command("start"))
@@ -1441,6 +1537,7 @@ async def text_router(message: Message):
         return
     uid, chat_id = message.from_user.id, message.chat.id
     add_xp(uid, 1)
+    remember(chat_id, uid, display_name(message.from_user), text)
 
     # Игровые ходы по обычному тексту.
     hangman = hangman_games.get(chat_id)
@@ -1522,7 +1619,7 @@ async def text_router(message: Message):
         await message.reply(f"🐾 Сегодня ты — <b>{animal}</b>!\n{esc(description)}")
         return
     if lower in ("бобчат", "bobchat"):
-        await message.reply("На связи 😎")
+        await message.reply("На связи.")
         return
     if lower.startswith("бобчат,") and chat_settings[chat_id]["ai"]:
         await run_ai(message, text.split(",", 1)[1].strip())
