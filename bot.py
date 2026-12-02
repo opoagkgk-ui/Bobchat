@@ -1614,6 +1614,10 @@ SPAM_GAP_ANY = 1.0       # 3 любых сообщения подряд, инт�
 SPAM_GAP_STICKER = 2.0   # 3 стикера подряд, интервал не больше 2 с
 SPAM_COUNT = 3
 SPAM_BLOCK_SECONDS = 5   # после срабатывания все сообщения человека удаляются столько секунд
+SPAM_WORD_MIN = 5        # слова длиннее 4 букв
+SPAM_WORD_COUNT = 3      # повторённые 3 и больше раз
+SPAM_WORD_WINDOW = 10.0  # за 10 секунд
+spam_words = defaultdict(deque)   # (chat, user) -> (время, слово, id сообщения)
 spam_blocked = {}        # (chat, user) -> до какого момента (monotonic) удаляем всё
 spam_history = defaultdict(lambda: deque(maxlen=SPAM_COUNT))   # (chat, user) -> (время, вид, текст, id сообщения)
 
@@ -1623,6 +1627,22 @@ def _spam_kind(message):
         return "sticker", ""
     text = (message.text or message.caption or "").strip().lower()
     return "other", re.sub(r"\s+", " ", text)
+
+
+def _spam_word_ids(key, message, now):
+    """Слово длиннее 4 букв, встреченное 3+ раза за 10 с (в одном или нескольких сообщениях)."""
+    text = (message.text or message.caption or "").lower().replace("ё", "е")
+    words = [w for w in re.findall(r"[a-zа-я0-9]+", text) if len(w) >= SPAM_WORD_MIN]
+    dq = spam_words[key]
+    while dq and now - dq[0][0] > SPAM_WORD_WINDOW:
+        dq.popleft()
+    for w in words:
+        dq.append((now, w, message.message_id))
+    for w in set(words):
+        hits = [e for e in dq if e[1] == w]
+        if len(hits) >= SPAM_WORD_COUNT:
+            return sorted({e[2] for e in hits})
+    return None
 
 
 def _spam_chain(hist):
@@ -1690,13 +1710,15 @@ class AntiSpam(BaseMiddleware):
                     pass
                 return
             hist = spam_history[key]
-            hist.append((time.monotonic(), kind, norm, m.message_id))
+            now = time.monotonic()
+            hist.append((now, kind, norm, m.message_id))
             chain = _spam_chain(hist)
-            if chain and not await is_admin(m, m.from_user.id):
-                ids = [c[3] for c in chain]
+            ids = [c[3] for c in chain] if chain else _spam_word_ids(key, m, now)
+            if ids and not await is_admin(m, m.from_user.id):
                 until = time.monotonic() + SPAM_BLOCK_SECONDS
                 spam_blocked[key] = until
                 hist.clear()
+                spam_words[key].clear()
                 try:
                     await bot.delete_messages(m.chat.id, ids)
                 except (TelegramBadRequest, TelegramForbiddenError):
