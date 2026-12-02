@@ -1620,6 +1620,7 @@ SPAM_CHAR_RUN = 30       # одна буква подряд 30 раз и бол�
 SPAM_WORD_COUNT = 3      # повторённые 3 и больше раз
 SPAM_WORD_WINDOW = 10.0  # за 10 секунд
 spam_words = defaultdict(deque)   # (chat, user) -> (время, слово, id сообщения)
+spam_test_users = set()   # админы, на которых антиспам включён для проверки (/spamtest)
 spam_blocked = {}        # (chat, user) -> до какого момента (monotonic) удаляем всё
 spam_history = defaultdict(lambda: deque(maxlen=SPAM_COUNT))   # (chat, user) -> (время, вид, текст, id сообщения)
 
@@ -1718,7 +1719,11 @@ class AntiSpam(BaseMiddleware):
             hist.append((now, kind, norm, m.message_id))
             chain = _spam_chain(hist)
             ids = [c[3] for c in chain] if chain else _spam_word_ids(key, m, now)
-            if ids and not await is_admin(m, m.from_user.id):
+            exempt = ids and m.from_user.id not in spam_test_users and await is_admin(m, m.from_user.id)
+            if ids and exempt:
+                log.info("Антиспам: сработал на админа %s в чате %s, пропускаю (для проверки: /spamtest)",
+                         m.from_user.id, m.chat.id)
+            if ids and not exempt:
                 until = time.monotonic() + SPAM_BLOCK_SECONDS
                 spam_blocked[key] = until
                 hist.clear()
@@ -1733,6 +1738,20 @@ class AntiSpam(BaseMiddleware):
 
 
 dp.message.outer_middleware(AntiSpam())
+
+
+@dp.message(Command("spamtest"))
+async def spamtest_cmd(message: Message):
+    if not message.from_user or not await is_admin(message, message.from_user.id):
+        return
+    uid = message.from_user.id
+    if uid in spam_test_users:
+        spam_test_users.discard(uid)
+        await message.reply("Проверка антиспама выключена: администраторов бот снова не трогает.")
+    else:
+        spam_test_users.add(uid)
+        await message.reply("Проверка антиспама включена: на тебя правила действуют так же, как на всех. "
+                            "Повтори команду, чтобы выключить.")
 
 
 @dp.errors()
