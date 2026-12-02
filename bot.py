@@ -1,5 +1,6 @@
 import asyncio
 import html
+import json
 import logging
 import os
 import random
@@ -428,7 +429,7 @@ async def help_cmd(message: Message):
         "Переменные: #имя #фамилия #юзер #id #чат\n"
         "/settings — настройки чата\n\n"
         "<b>🎮 Игры</b>\n"
-        "/quiz — викторина с вариантами\n"
+        "/quiz [тема] — сложная викторина от ИИ; тему можно указать, например /quiz астрономия\n"
         "/guess — угадай число; /guess 7 — попытка\n"
         "/hangman — виселица; затем отправляй буквы\n"
         "/ttt — крестики-нолики с ботом\n"
@@ -825,19 +826,71 @@ async def dare_cmd(message: Message):
     await message.reply("🔥 <b>Действие:</b> " + random.choice(DARES))
 
 
+QUIZ_TOPICS = ["история", "география", "физика", "химия", "биология", "астрономия", "литература", "музыка",
+               "кино", "искусство", "математика", "логика", "технологии и программирование", "языки и этимология",
+               "спорт", "мифология", "медицина", "экономика", "архитектура", "наука и изобретения", "еда и кулинария",
+               "философия", "игры и киберспорт"]
+quiz_recent = defaultdict(lambda: deque(maxlen=40))   # chat_id -> последние вопросы, чтобы не повторялись
+QUIZ_XP = 30
+
+
+async def generate_quiz(chat_id, topic=""):
+    """Сложный вопрос с четырьмя вариантами от ИИ. Возвращает (вопрос, варианты, индекс, пояснение) или None."""
+    if not GROQ_API_KEY:
+        return None
+    topic = topic.strip()[:60] or random.choice(QUIZ_TOPICS)
+    seen = "; ".join(list(quiz_recent[chat_id])[-15:])
+    prompt = (
+        f"Составь один ОЧЕНЬ СЛОЖНЫЙ вопрос викторины по теме: {topic}.\n"
+        "Сложность: уровень знатока, который знает тему намного глубже среднего человека. Не бери общеизвестные факты, "
+        "популярные школьные вопросы и то, что угадывается здравым смыслом. Нужен конкретный проверяемый факт, "
+        "дата, имя, число, термин или следствие, до которого надо додуматься или реально знать.\n"
+        "Четыре варианта ответа: один верный и три правдоподобных, близких по смыслу и формату, чтобы не угадать "
+        "по виду. Верный вариант ставь на случайную позицию. Все факты должны быть точными, спорных вопросов не бери. "
+        "Без эмодзи. Каждый вариант короче 60 символов, вопрос короче 250.\n"
+        + (f"Не повторяй эти вопросы: {seen}\n" if seen else "")
+        + 'Верни ТОЛЬКО JSON без пояснений вокруг: {"question": "...", "options": ["...", "...", "...", "..."], '
+          '"correct": 0, "explanation": "одно предложение, почему это верно"} где correct это индекс верного варианта от 0 до 3.'
+    )
+    for _ in range(2):
+        try:
+            raw = await _groq([{"role": "user", "content": prompt}], temperature=0.9, max_tokens=700)
+            data = json.loads(re.search(r"\{.*\}", raw, re.S).group(0))
+            q = str(data["question"]).strip()
+            opts = [str(o).strip() for o in data["options"]]
+            correct = int(data["correct"])
+            if len(opts) != 4 or len(set(o.lower() for o in opts)) != 4 or not 0 <= correct <= 3 or not q:
+                continue
+            if any(not o or len(o) > 60 for o in opts) or len(q) > 300:
+                continue
+            quiz_recent[chat_id].append(q[:80])
+            return q, opts, correct, str(data.get("explanation", "")).strip()[:250]
+        except Exception:
+            log.exception("Quiz generation failed")
+    return None
+
+
 @dp.message(Command("quiz"))
-async def quiz_cmd(message: Message):
-    q, options, correct = random.choice(QUIZZES)
-    quiz_games[message.chat.id] = {
-        "answer": options[correct].lower(), "expires": time.monotonic() + 90,
-        "host": message.from_user.id,
+async def quiz_cmd(message: Message, command: CommandObject):
+    chat_id = message.chat.id
+    topic = (command.args or "").strip()
+    status = await message.reply("Придумываю вопрос…")
+    generated = await generate_quiz(chat_id, topic)
+    explanation = ""
+    if generated:
+        q, options, correct, explanation = generated
+    else:
+        q, options, correct = random.choice(QUIZZES)
+    quiz_games[chat_id] = {
+        "answer": options[correct].lower(), "expires": time.monotonic() + 120,
+        "host": message.from_user.id, "options": options, "correct_index": correct,
+        "explanation": explanation, "tried": set(), "xp": QUIZ_XP if generated else 10,
     }
-    rows = []
-    for index, option in enumerate(options):
-        rows.append([InlineKeyboardButton(text=option, callback_data=f"quiz:{message.chat.id}:{index}")])
-    quiz_games[message.chat.id]["options"] = options
-    quiz_games[message.chat.id]["correct_index"] = correct
-    await message.answer("🧠 <b>Викторина!</b>\n" + esc(q) + "\n\nВыбери ответ:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    rows = [[InlineKeyboardButton(text=option, callback_data=f"quiz:{chat_id}:{index}")]
+            for index, option in enumerate(options)]
+    head = "🧠 <b>Викторина</b>" + (f" · {esc(topic)}" if topic and generated else "")
+    sub = f"За верный ответ +{quiz_games[chat_id]['xp']} XP. На раунд 2 минуты, на человека одна попытка."
+    await status.edit_text(f"{head}\n\n{esc(q)}\n\n<i>{sub}</i>", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 @dp.callback_query(F.data.startswith("quiz:"))
@@ -850,13 +903,20 @@ async def quiz_callback(callback: CallbackQuery):
             quiz_games.pop(chat_id, None)
             await callback.answer("Раунд уже закончился.", show_alert=True)
             return
+        uid = callback.from_user.id
+        if uid in game["tried"]:
+            await callback.answer("Ты уже отвечал в этом раунде.", show_alert=True)
+            return
+        game["tried"].add(uid)
         if index == game["correct_index"]:
-            user_stats[callback.from_user.id]["wins"] += 1
-            user_stats[callback.from_user.id]["xp"] += 10
-            await callback.message.edit_text(f"✅ Верно, {esc(callback.from_user.first_name)}! +10 XP.\nОтвет: <b>{esc(game['answer'])}</b>")
+            user_stats[uid]["wins"] += 1
+            user_stats[uid]["xp"] += game["xp"]
+            extra = f"\n{esc(game['explanation'])}" if game.get("explanation") else ""
+            await callback.message.edit_text(
+                f"✅ Верно, {esc(callback.from_user.first_name)}. +{game['xp']} XP.\nОтвет: <b>{esc(game['options'][index])}</b>{extra}")
             quiz_games.pop(chat_id, None)
         else:
-            await callback.answer("Не-а, попробуй ещё!", show_alert=False)
+            await callback.answer("Неверно. В этом раунде у тебя больше нет попыток.", show_alert=True)
     except Exception:
         log.exception("Quiz callback failed")
         await callback.answer("Не удалось обработать ответ.")
@@ -1569,8 +1629,8 @@ async def text_router(message: Message):
     if quiz and time.monotonic() < quiz["expires"] and text.lower().strip(" .!?") == quiz["answer"]:
         quiz_games.pop(chat_id, None)
         user_stats[uid]["wins"] += 1
-        user_stats[uid]["xp"] += 10
-        await message.reply(f"✅ Верно, {mention(message.from_user)}! +10 XP")
+        user_stats[uid]["xp"] += quiz.get("xp", 10)
+        await message.reply(f"✅ Верно, {mention(message.from_user)}! +{quiz.get('xp', 10)} XP")
         return
 
     guess = guess_games.get(chat_id)
