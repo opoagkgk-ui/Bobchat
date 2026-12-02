@@ -1610,7 +1610,7 @@ async def text_router(message: Message):
 from aiogram import BaseMiddleware
 
 SPAM_GAP_ANY = 1.0       # 3 любых сообщения подряд, интервал между соседними не больше 1 с
-SPAM_GAP_SAME = 2.0      # 3 одинаковых сообщения подряд, интервал не больше 2 с
+# 3 одинаковых сообщения подряд ловятся при любом интервале
 SPAM_GAP_STICKER = 2.0   # 3 стикера подряд, интервал не больше 2 с
 SPAM_COUNT = 3
 SPAM_BLOCK_SECONDS = 5   # после срабатывания все сообщения человека удаляются столько секунд
@@ -1635,7 +1635,7 @@ def _spam_chain(hist):
     if kinds == {"sticker"} and all(g <= SPAM_GAP_STICKER for g in gaps):
         return last
     texts = {m[2] for m in last}
-    if kinds == {"other"} and len(texts) == 1 and next(iter(texts)) and all(g <= SPAM_GAP_SAME for g in gaps):
+    if kinds == {"other"} and len(texts) == 1 and next(iter(texts)):   # одинаковые: интервал не важен
         return last
     if all(g <= SPAM_GAP_ANY for g in gaps):
         return last
