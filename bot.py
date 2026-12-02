@@ -348,7 +348,7 @@ async def help_cmd(message: Message):
         "/fact /animal /profile /top — факты, животные, профиль и рейтинг\n"
         "Также работают фразы «мой факт», «моё животное» и «Бобчат, ...».\n\n"
         "<b>🎵 Музыка</b>\n"
-        "/music название — поиск трека на YouTube и SoundCloud; выбери результат кнопкой.\n"
+        "/music название — поиск трека на SoundCloud; выбери результат кнопкой.\n"
         "/music ссылка — поиск трека по ссылке на музыкальный сервис.\n\n"
         "<b>🤖 ИИ</b>\n"
         "/ai вопрос — спросить ИИ; можно ответить на сообщение бота.\n\n"
@@ -1183,28 +1183,7 @@ def _music_search_platform(prefix, query, count, tag):
 
 
 def _music_search(query):
-    from concurrent.futures import ThreadPoolExecutor
-
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        youtube_future = executor.submit(
-            _music_search_platform, "ytsearch", query, 8, "▶️"
-        )
-        soundcloud_future = executor.submit(
-            _music_search_platform, "scsearch", query, 6, "☁️"
-        )
-        youtube = youtube_future.result()
-        soundcloud = soundcloud_future.result()
-
-    results, seen = [], set()
-    for index in range(max(len(youtube), len(soundcloud))):
-        for source in (youtube, soundcloud):
-            if index < len(source):
-                item = source[index]
-                key = re.sub(r"\W+", "", item[1].lower())[:40]
-                if key not in seen:
-                    seen.add(key)
-                    results.append(item)
-    return results[:10]
+    return _music_search_platform("scsearch", query, 10, "☁️")[:10]
 
 
 def _music_results_text(query, items):
@@ -1216,7 +1195,7 @@ def _music_results_text(query, items):
             + (f"  <i>{formatted}</i>" if formatted else "")
         )
     lines.append(
-        "\n▶️ YouTube · ☁️ SoundCloud\n"
+        "\n☁️ SoundCloud\n"
         "<i>Нажми на номер — выбранный трек скачается и придёт сюда.</i>"
     )
     return "\n".join(lines)
@@ -1318,7 +1297,7 @@ async def music_cmd(message: Message, command: CommandObject):
                 "Напиши название: <code>/music исполнитель трек</code>"
             )
             return
-    status = await message.reply(f"🔎 <i>Ищу «{esc(query)}» на YouTube и SoundCloud…</i>")
+    status = await message.reply(f"🔎 <i>Ищу «{esc(query)}» на SoundCloud…</i>")
     try:
         items = await asyncio.get_running_loop().run_in_executor(
             None, _music_search, query
