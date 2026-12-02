@@ -1614,7 +1614,9 @@ SPAM_GAP_ANY = 1.0       # 3 любых сообщения подряд, инт�
 SPAM_GAP_STICKER = 2.0   # 3 стикера подряд, интервал не больше 2 с
 SPAM_COUNT = 3
 SPAM_BLOCK_SECONDS = 5   # после срабатывания все сообщения человека удаляются столько секунд
-SPAM_WORD_MIN = 5        # слова длиннее 4 букв
+SPAM_WORD_MIN = 5        # слова длиннее 4 букв: 3 повтора
+SPAM_SHORT_COUNT = 5     # короткие слова («да», «а»): 5 повторов за то же время
+SPAM_CHAR_RUN = 10       # одна буква подряд 10 раз и больше («ааааааааааа»)
 SPAM_WORD_COUNT = 3      # повторённые 3 и больше раз
 SPAM_WORD_WINDOW = 10.0  # за 10 секунд
 spam_words = defaultdict(deque)   # (chat, user) -> (время, слово, id сообщения)
@@ -1632,7 +1634,9 @@ def _spam_kind(message):
 def _spam_word_ids(key, message, now):
     """Слово длиннее 4 букв, встреченное 3+ раза за 10 с (в одном или нескольких сообщениях)."""
     text = (message.text or message.caption or "").lower().replace("ё", "е")
-    words = [w for w in re.findall(r"[a-zа-я0-9]+", text) if len(w) >= SPAM_WORD_MIN]
+    if re.search(r"(.)\1{%d,}" % (SPAM_CHAR_RUN - 1), text.replace(" ", "")) and re.search(r"[a-zа-я]", text):
+        return [message.message_id]
+    words = re.findall(r"[a-zа-я0-9]+", text)
     dq = spam_words[key]
     while dq and now - dq[0][0] > SPAM_WORD_WINDOW:
         dq.popleft()
@@ -1640,7 +1644,7 @@ def _spam_word_ids(key, message, now):
         dq.append((now, w, message.message_id))
     for w in set(words):
         hits = [e for e in dq if e[1] == w]
-        if len(hits) >= SPAM_WORD_COUNT:
+        if len(hits) >= (SPAM_WORD_COUNT if len(w) >= SPAM_WORD_MIN else SPAM_SHORT_COUNT):
             return sorted({e[2] for e in hits})
     return None
 
