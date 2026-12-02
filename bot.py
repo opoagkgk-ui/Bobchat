@@ -1585,31 +1585,6 @@ async def text_router(message: Message):
             await message.reply("⬆️ Больше!" if value < guess["number"] else "⬇️ Меньше!")
         return
 
-    # Антифлуд: администраторов не трогаем.
-    if message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP) and chat_settings[chat_id]["antispam"] and not await is_admin(message, uid):
-        now = time.monotonic()
-        key = (chat_id, uid)
-        events = flood_events[key]
-        while events and now - events[0] > FLOOD_WINDOW:
-            events.popleft()
-        events.append(now)
-        normalized = re.sub(r"\s+", " ", text.lower()).strip()
-        previous = last_messages.get(key)
-        last_messages[key] = (normalized, now)
-        flood = len(events) > FLOOD_LIMIT
-        duplicate = bool(previous and previous[0] == normalized and now - previous[1] < 12)
-        if flood or duplicate:
-            try:
-                await message.delete()
-                await bot.restrict_chat_member(
-                    chat_id, uid, permissions=ChatPermissions(can_send_messages=False),
-                    until_date=datetime.now(timezone.utc) + timedelta(minutes=FLOOD_MUTE_MINUTES),
-                )
-                await bot.send_message(chat_id, f"🛡 {mention(message.from_user)}, антиспам ограничил отправку на {FLOOD_MUTE_MINUTES} мин.")
-            except (TelegramBadRequest, TelegramForbiddenError):
-                log.info("Could not apply anti-flood restriction in chat %s", chat_id)
-            return
-
     lower = text.lower()
     if lower == "мой факт":
         await message.reply("🧠 " + random.choice(FACTS))
@@ -1629,6 +1604,63 @@ async def text_router(message: Message):
         me = await bot.get_me()
         if message.reply_to_message.from_user.id == me.id:
             await run_ai(message, text)
+
+
+# ---------- Антиспам ----------
+from aiogram import BaseMiddleware
+
+SPAM_GAP_ANY = 0.5       # 3 любых сообщения подряд, интервал между соседними не больше 0.5 с
+SPAM_GAP_SAME = 1.5      # 3 одинаковых сообщения подряд, интервал не больше 1.5 с
+SPAM_GAP_STICKER = 2.0   # 3 стикера подряд, интервал не больше 2 с
+SPAM_COUNT = 3
+spam_history = defaultdict(lambda: deque(maxlen=SPAM_COUNT))   # (chat, user) -> (время, вид, текст, id сообщения)
+
+
+def _spam_kind(message):
+    if message.sticker:
+        return "sticker", ""
+    text = (message.text or message.caption or "").strip().lower()
+    return "other", re.sub(r"\s+", " ", text)
+
+
+def _spam_chain(hist):
+    """Возвращает список сообщений серии, если последние SPAM_COUNT нарушают правило."""
+    if len(hist) < SPAM_COUNT:
+        return None
+    last = list(hist)
+    gaps = [last[i + 1][0] - last[i][0] for i in range(SPAM_COUNT - 1)]
+    kinds = {m[1] for m in last}
+    if kinds == {"sticker"} and all(g <= SPAM_GAP_STICKER for g in gaps):
+        return last
+    texts = {m[2] for m in last}
+    if kinds == {"other"} and len(texts) == 1 and next(iter(texts)) and all(g <= SPAM_GAP_SAME for g in gaps):
+        return last
+    if all(g <= SPAM_GAP_ANY for g in gaps):
+        return last
+    return None
+
+
+class AntiSpam(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        m = event
+        if (m.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP) and m.from_user and not m.from_user.is_bot
+                and chat_settings[m.chat.id]["antispam"]):
+            kind, norm = _spam_kind(m)
+            key = (m.chat.id, m.from_user.id)
+            hist = spam_history[key]
+            hist.append((time.monotonic(), kind, norm, m.message_id))
+            chain = _spam_chain(hist)
+            if chain and not await is_admin(m, m.from_user.id):
+                ids = [c[3] for c in chain]
+                try:
+                    await bot.delete_messages(m.chat.id, ids)
+                except (TelegramBadRequest, TelegramForbiddenError):
+                    log.info("Антиспам не смог удалить сообщения в чате %s", m.chat.id)
+                return
+        return await handler(event, data)
+
+
+dp.message.outer_middleware(AntiSpam())
 
 
 @dp.errors()
