@@ -1609,10 +1609,12 @@ async def text_router(message: Message):
 # ---------- Антиспам ----------
 from aiogram import BaseMiddleware
 
-SPAM_GAP_ANY = 0.5       # 3 любых сообщения подряд, интервал между соседними не больше 0.5 с
-SPAM_GAP_SAME = 1.5      # 3 одинаковых сообщения подряд, интервал не больше 1.5 с
+SPAM_GAP_ANY = 1.0       # 3 любых сообщения подряд, интервал между соседними не больше 1 с
+SPAM_GAP_SAME = 2.0      # 3 одинаковых сообщения подряд, интервал не больше 2 с
 SPAM_GAP_STICKER = 2.0   # 3 стикера подряд, интервал не больше 2 с
 SPAM_COUNT = 3
+SPAM_BLOCK_SECONDS = 5   # после срабатывания все сообщения человека удаляются столько секунд
+spam_blocked = {}        # (chat, user) -> до какого момента (monotonic) удаляем всё
 spam_history = defaultdict(lambda: deque(maxlen=SPAM_COUNT))   # (chat, user) -> (время, вид, текст, id сообщения)
 
 
@@ -1640,6 +1642,40 @@ def _spam_chain(hist):
     return None
 
 
+def _sec_word(n):
+    if n % 10 == 1 and n % 100 != 11:
+        return "секунда"
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return "секунды"
+    return "секунд"
+
+
+async def _spam_countdown(chat_id, user, until):
+    text = lambda n: f"{mention(user)}, вам запрещено говорить за спам, осталось: {n} {_sec_word(n)}"
+    try:
+        note = await bot.send_message(chat_id, text(SPAM_BLOCK_SECONDS))
+    except (TelegramBadRequest, TelegramForbiddenError):
+        return
+    try:
+        while True:
+            left = int(until - time.monotonic() + 0.99)
+            if left <= 0:
+                break
+            await asyncio.sleep(1)
+            left = int(until - time.monotonic() + 0.5)
+            if left <= 0:
+                break
+            try:
+                await note.edit_text(text(left))
+            except TelegramBadRequest:
+                pass
+    finally:
+        try:
+            await note.delete()
+        except (TelegramBadRequest, TelegramForbiddenError):
+            pass
+
+
 class AntiSpam(BaseMiddleware):
     async def __call__(self, handler, event, data):
         m = event
@@ -1647,15 +1683,25 @@ class AntiSpam(BaseMiddleware):
                 and chat_settings[m.chat.id]["antispam"]):
             kind, norm = _spam_kind(m)
             key = (m.chat.id, m.from_user.id)
+            if time.monotonic() < spam_blocked.get(key, 0):
+                try:
+                    await m.delete()
+                except (TelegramBadRequest, TelegramForbiddenError):
+                    pass
+                return
             hist = spam_history[key]
             hist.append((time.monotonic(), kind, norm, m.message_id))
             chain = _spam_chain(hist)
             if chain and not await is_admin(m, m.from_user.id):
                 ids = [c[3] for c in chain]
+                until = time.monotonic() + SPAM_BLOCK_SECONDS
+                spam_blocked[key] = until
+                hist.clear()
                 try:
                     await bot.delete_messages(m.chat.id, ids)
                 except (TelegramBadRequest, TelegramForbiddenError):
                     log.info("Антиспам не смог удалить сообщения в чате %s", m.chat.id)
+                asyncio.create_task(_spam_countdown(m.chat.id, m.from_user, until))
                 return
         return await handler(event, data)
 
