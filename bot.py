@@ -1614,8 +1614,8 @@ SPAM_GAP_ANY = 1.0       # 3 любых сообщения подряд, инт�
 SPAM_GAP_STICKER = 2.0   # 3 стикера подряд, интервал не больше 2 с
 SPAM_COUNT = 3
 SPAM_BLOCK_SECONDS = 5   # после срабатывания все сообщения человека удаляются столько секунд
-SPAM_WORD_MIN = 5        # слова длиннее 4 букв: 3 повтора
-SPAM_SHORT_COUNT = 5     # короткие слова («да», «а»): 5 повторов за то же время
+SPAM_WORD_MIN = 4        # слова от 4 букв: 3 сообщения с ним за 10 с
+SPAM_SHORT_COUNT = 5     # короче 4 букв («да», «а»): 5 сообщений за 10 с
 SPAM_CHAR_RUN = 10       # одна буква подряд 10 раз и больше («ааааааааааа»)
 SPAM_WORD_COUNT = 3      # повторённые 3 и больше раз
 SPAM_WORD_WINDOW = 10.0  # за 10 секунд
@@ -1637,13 +1637,10 @@ def _spam_word_ids(key, message, now):
     if re.search(r"(.)\1{%d,}" % (SPAM_CHAR_RUN - 1), text.replace(" ", "")) and re.search(r"[a-zа-я]", text):
         return [message.message_id]
     words = re.findall(r"[a-zа-я0-9]+", text)
-    for w in set(words):
-        if words.count(w) >= 3:          # одно и то же слово 3+ раза в одном сообщении
-            return [message.message_id]
     dq = spam_words[key]
     while dq and now - dq[0][0] > SPAM_WORD_WINDOW:
         dq.popleft()
-    for w in words:
+    for w in set(words):      # считаем сообщения, а не повторы внутри одного
         dq.append((now, w, message.message_id))
     for w in set(words):
         hits = [e for e in dq if e[1] == w]
