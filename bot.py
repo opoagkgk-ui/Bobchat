@@ -132,6 +132,15 @@ def init(path):
         CREATE TABLE IF NOT EXISTS eco_items(
             uid INTEGER, kind TEXT, key TEXT, level INTEGER DEFAULT 1,
             PRIMARY KEY(uid, kind, key));
+        CREATE TABLE IF NOT EXISTS eco_life(
+            uid INTEGER PRIMARY KEY, city TEXT NOT NULL DEFAULT 'Пригород',
+            rebirths INTEGER NOT NULL DEFAULT 0, last_tax REAL NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS eco_custom_biz(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, name TEXT NOT NULL,
+            kind TEXT NOT NULL, price INTEGER NOT NULL, income INTEGER NOT NULL,
+            legal INTEGER NOT NULL DEFAULT 1, docs_until REAL NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1, tax_due INTEGER NOT NULL DEFAULT 0,
+            created REAL NOT NULL);
         """)
         for col in ("title TEXT DEFAULT ''", "titles_seen TEXT DEFAULT ''"):
             try:
@@ -188,6 +197,12 @@ def income_per_hour(uid):
         for k, lv in _items(uid, "biz").items():
             if k in BIZ:
                 total += biz_income_hour(k, lv)
+        custom = _conn.execute("SELECT COALESCE(SUM(income),0) FROM eco_custom_biz WHERE uid=? AND active=1", (uid,)).fetchone()[0]
+        total += int(custom or 0)
+        life = _conn.execute("SELECT city,rebirths FROM eco_life WHERE uid=?", (uid,)).fetchone()
+        if life:
+            factors = {"Пригород": 1.0, "Центр": 1.18, "Порт": 1.10, "Технопарк": 1.30, "Старый район": 0.92}
+            total = int(total * factors.get(life["city"], 1.0) * (1 + life["rebirths"] * 0.05))
         return total
 
 
@@ -965,6 +980,148 @@ def setup_economy(dp, db_path, owner_ids=()):
             _conn.execute("UPDATE eco_users SET cash=MAX(cash+?,0) WHERE uid=?", (amount, target.id))
             _conn.commit()
         await message.reply(f"Готово: {amount:+d} {CUR} для {esc(target.first_name)}.")
+
+
+    CITIES = {"Пригород": (1.0, 0), "Центр": (1.18, 25000), "Порт": (1.10, 15000),
+              "Технопарк": (1.30, 50000), "Старый район": (0.92, 0)}
+    CUSTOM_TYPES = {"кафе": (18000, 900), "магазин": (26000, 1300), "it": (52000, 2800),
+                    "доставка": (14000, 750), "производство": (85000, 4200),
+                    "ночной клуб": (40000, 2200), "подпольный клуб": (12000, 3600),
+                    "контрабанда": (20000, 5200)}
+
+    def life(uid):
+        _conn.execute("INSERT OR IGNORE INTO eco_life(uid) VALUES(?)", (uid,))
+        return _conn.execute("SELECT * FROM eco_life WHERE uid=?", (uid,)).fetchone()
+
+    @dp.message(Command("city", "cities"))
+    async def life_city(message: Message, command: CommandObject):
+        uid, name = who(message)
+        get_user(uid, name)
+        row = life(uid)
+        target = (command.args or "").strip()
+        if target:
+            if target not in CITIES:
+                await message.reply("Районы: " + ", ".join(CITIES))
+                return
+            price = CITIES[target][1]
+            u = get_user(uid)
+            if u["cash"] < price:
+                await message.reply("Переезд стоит " + fmt(price) + ". Не хватает денег.")
+                return
+            _conn.execute("UPDATE eco_users SET cash=cash-? WHERE uid=?", (price, uid))
+            _conn.execute("UPDATE eco_life SET city=? WHERE uid=?", (target, uid))
+            _conn.commit()
+            await message.reply("Переезд в " + esc(target) + " завершён. Множитель дохода ×" + str(CITIES[target][0]) + ".")
+            return
+        await message.reply("Твой район: " + esc(row["city"]) + "\n" +
+            "\n".join(k + ": доход ×" + str(v[0]) + ", переезд " + fmt(v[1]) for k,v in CITIES.items()) +
+            "\nПереезд: /city Центр")
+
+    @dp.message(Command("bizcreate"))
+    async def life_biz_create(message: Message, command: CommandObject):
+        if not message.from_user:
+            return
+        uid, name = who(message)
+        get_user(uid, name)
+        parts = (command.args or "").split("|")
+        if len(parts) < 2:
+            await message.reply("Формат: /bizcreate Название | тип | легальный/нелегальный\nТипы: " + ", ".join(CUSTOM_TYPES))
+            return
+        title, kind = parts[0].strip()[:40], parts[1].strip().lower()
+        illegal = len(parts) > 2 and parts[2].strip().lower() in ("нелегальный", "нелегально", "illegal")
+        if not title or kind not in CUSTOM_TYPES:
+            await message.reply("Неверное название или тип. Пример: /bizcreate Кофе у дома | кафе | легальный")
+            return
+        base_price, base_income = CUSTOM_TYPES[kind]
+        market = random.uniform(0.82, 1.22) * CITIES.get(life(uid)["city"], (1.0,0))[0]
+        price, income = int(base_price * market), int(base_income * market)
+        if illegal:
+            income = int(income * 1.65)
+        u = get_user(uid)
+        if u["cash"] < price:
+            await message.reply("Открытие стоит " + fmt(price) + ", у тебя " + fmt(u["cash"]) + ".")
+            return
+        now = time.time()
+        _conn.execute("UPDATE eco_users SET cash=cash-? WHERE uid=?", (price, uid))
+        _conn.execute("INSERT INTO eco_custom_biz(uid,name,kind,price,income,legal,docs_until,created) VALUES(?,?,?,?,?,?,?,?)",
+                      (uid,title,kind,price,income,0 if illegal else 1,now+7*86400 if not illegal else 0,now))
+        _conn.commit()
+        await message.reply("Бизнес создан: <b>" + esc(title) + "</b>\nТип: " + esc(kind) +
+            (" · нелегальный ⚠️" if illegal else " · легальный ✅") + "\nЦена по рынку: " + fmt(price) +
+            "\nДоход: " + fmt(income) + "/ч" +
+            ("\nРиск проверок, штрафа, розыска и закрытия повышен." if illegal else "\nЛицензия действует 7 дней."))
+
+    @dp.message(Command("bizstatus", "bizdocs"))
+    async def life_biz_status(message: Message):
+        if not message.from_user:
+            return
+        uid, name = who(message)
+        get_user(uid, name)
+        now = time.time()
+        rows = _conn.execute("SELECT * FROM eco_custom_biz WHERE uid=? ORDER BY id", (uid,)).fetchall()
+        if not rows:
+            await message.reply("Своего бизнеса пока нет. Создать: /bizcreate Название | тип | легальный")
+            return
+        output = []
+        for b in rows:
+            if b["active"] and b["legal"] and now >= b["docs_until"]:
+                fee = max(500, int(b["price"] * 0.025))
+                _conn.execute("UPDATE eco_custom_biz SET docs_until=?,tax_due=tax_due+? WHERE id=?",
+                              (now+7*86400,fee,b["id"]))
+                output.append("📋 Проверка " + esc(b["name"]) + ": документы продлены, сбор " + fmt(fee))
+            elif b["active"] and not b["legal"] and now >= b["docs_until"]:
+                if random.random() < 0.25:
+                    fine = max(1000, int(b["price"] * random.uniform(0.08,0.22)))
+                    _conn.execute("UPDATE eco_custom_biz SET active=0 WHERE id=?", (b["id"],))
+                    _conn.execute("UPDATE eco_life SET last_tax=last_tax WHERE uid=?", (uid,))
+                    output.append("🚔 Проверка закрыла " + esc(b["name"]) + ". Штраф " + fmt(fine) + ".")
+                else:
+                    _conn.execute("UPDATE eco_custom_biz SET docs_until=? WHERE id=?", (now+86400,b["id"]))
+                    output.append("🕵️ Проверка " + esc(b["name"]) + ": пока удалось избежать закрытия.")
+            state = "работает" if b["active"] else "закрыт"
+            output.append("🏢 " + esc(b["name"]) + " — " + state + "; налоговый долг " + fmt(b["tax_due"]) +
+                          "; доход " + fmt(b["income"]) + "/ч")
+        _conn.commit()
+        await message.reply("\n".join(output))
+
+    @dp.message(Command("biztax", "paytax"))
+    async def life_pay_tax(message: Message):
+        if not message.from_user:
+            return
+        uid, name = who(message)
+        u = get_user(uid, name)
+        rows = _conn.execute("SELECT tax_due FROM eco_custom_biz WHERE uid=? AND tax_due>0", (uid,)).fetchall()
+        total = sum(r["tax_due"] for r in rows)
+        if not total:
+            await message.reply("Налоговых задолженностей нет.")
+            return
+        if u["cash"] < total:
+            await message.reply("К оплате " + fmt(total) + ", у тебя " + fmt(u["cash"]) + ".")
+            return
+        _conn.execute("UPDATE eco_users SET cash=cash-? WHERE uid=?", (total,uid))
+        _conn.execute("UPDATE eco_custom_biz SET tax_due=0 WHERE uid=?", (uid,))
+        _conn.commit()
+        await message.reply("🧾 Налоги оплачены: " + fmt(total))
+
+    @dp.message(Command("rebirth", "reincarnate"))
+    async def life_rebirth(message: Message):
+        if not message.from_user:
+            return
+        uid, name = who(message)
+        get_user(uid, name)
+        if net_worth(uid) < 2000000:
+            await message.reply("Для перерождения нужен капитал 2 000 000.")
+            return
+        row = life(uid)
+        count = row["rebirths"] + 1
+        _conn.execute("DELETE FROM eco_items WHERE uid=?", (uid,))
+        _conn.execute("DELETE FROM eco_custom_biz WHERE uid=?", (uid,))
+        _conn.execute("UPDATE eco_users SET cash=?,bank=0,works=0,job='courier',last_collect=? WHERE uid=?",
+                      (START_CASH + count*500,time.time(),uid))
+        _conn.execute("UPDATE eco_life SET rebirths=?,city='Пригород',last_tax=? WHERE uid=?", (count,time.time(),uid))
+        _conn.commit()
+        await message.reply("✨ Новая жизнь! Перерождение №" + str(count) +
+                            ". Постоянный бонус дохода +" + str(count*5) + "%. Имущество и профессия сброшены.")
 
     @dp.callback_query(lambda c: (c.data or "").startswith("eco:"))
     async def eco_cb(call: CallbackQuery):
