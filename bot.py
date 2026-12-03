@@ -1278,7 +1278,7 @@ def setup_economy(dp, db_path, owner_ids=()):
 
     @dp.message(Command("рынок", "stocks", "биржа"))
     async def life_market(message: Message):
-        rows = _conn.execute("SELECT symbol,name,price FROM eco_market_assets ORDER BY symbol").fetchall()
+        rows = _conn.execute("SELECT symbol,name,price FROM eco_market_assets WHERE symbol NOT IN (SELECT symbol FROM eco_custom_coins) ORDER BY symbol").fetchall()
         coins = _conn.execute("SELECT symbol,supply,price FROM eco_custom_coins JOIN eco_market_assets USING(symbol) ORDER BY symbol").fetchall()
         text = "📈 <b>Биржа BobChat</b>\n" + "\n".join(
             f"<b>{r['symbol']}</b> — {esc(r['name'])}: {fmt(round(r['price']))}"
@@ -1320,8 +1320,12 @@ def setup_economy(dp, db_path, owner_ids=()):
         if not state:
             return
         value = (message.text or "").strip()
+        if value.lower() in ("/cancel", "отмена"):
+            coin_creation.pop(uid, None)
+            await message.reply("Создание коина отменено.")
+            return
         if value.startswith("/"):
-            await message.reply("Заверши создание коина или введи обычный текст.")
+            await message.reply("Введи название или тикер коина. Для отмены отправь /cancel.")
             return
         if state["step"] == "name":
             if not 3 <= len(value) <= 24:
