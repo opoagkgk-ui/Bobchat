@@ -288,7 +288,8 @@ def _make_task(tier):
         opts = {ans}
         while len(opts) < 3:
             opts.add(ans + random.choice([-10, -2, -1, 1, 2, 10, 11, -11]))
-        opts = list(opts)        random.shuffle(opts)
+        opts = list(opts)
+        random.shuffle(opts)
         return "Посчитай в уме: <b>" + q + "</b>", [str(o) for o in opts], opts.index(ans)
     if kind == "odd":
         pairs = [("🍎", "🍏"), ("🔵", "🟣"), ("🐶", "🐱"), ("⭐", "🌟"), ("🚗", "🚕"), ("🌲", "🌴"), ("😀", "😃")]
@@ -1421,7 +1422,8 @@ def parse_duration(raw):
     match = re.match(r"^(\d+)([smhd])?$", (raw or "").strip().lower())
     if not match:
         return 600, (raw or "").strip()
-    amount = int(match.group(1))    multiplier = {"s": 1, "m": 60, "h": 3600, "d": 86400}[match.group(2) or "m"]
+    amount = int(match.group(1))
+    multiplier = {"s": 1, "m": 60, "h": 3600, "d": 86400}[match.group(2) or "m"]
     return min(max(amount * multiplier, 30), 366 * 86400), ""
 
 
@@ -2956,7 +2958,8 @@ class AntiSpam(BaseMiddleware):
             hist = spam_history[key]
             now = time.monotonic()
             hist.append((now, kind, norm, m.message_id))
-            chain = _spam_chain(hist)            ids = [c[3] for c in chain] if chain else _spam_word_ids(key, m, now)
+            chain = _spam_chain(hist)
+            ids = [c[3] for c in chain] if chain else _spam_word_ids(key, m, now)
             exempt = ids and m.from_user.id not in spam_test_users and await is_admin(m, m.from_user.id)
             if ids and exempt:
                 log.info("Антиспам: сработал на админа %s в чате %s, пропускаю (для проверки: /spamtest)",
