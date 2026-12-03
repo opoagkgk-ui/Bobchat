@@ -3418,6 +3418,7 @@ RESTORE_MAX_FILE = 100 * 1024 * 1024
 
 @dp.message(Command("restore_done"))
 async def restore_done_cmd(message: Message):
+    global _mem
     if not message.from_user or message.from_user.id != RESTORE_OWNER_ID or message.chat.type != ChatType.PRIVATE:
         return
     files = restore_uploads.get(RESTORE_OWNER_ID)
@@ -3470,6 +3471,7 @@ async def restore_done_cmd(message: Message):
                 _mem.commit()
 
         restore_uploads.pop(RESTORE_OWNER_ID, None)
+        shutil.rmtree(stage_dir, ignore_errors=True)
         await message.reply(
             "✅ База проверена и восстановлена: экономика, игроки, бизнесы, кредиты, "
             "монеты и история памяти загружены. Перезапуск не требуется."
@@ -3478,9 +3480,13 @@ async def restore_done_cmd(message: Message):
         log.exception("Database restore failed")
         # Если рабочие соединения уже закрылись, пробуем поднять их снова.
         try:
-            if _conn is None:
+            try:
+                _conn.execute("SELECT 1")
+            except Exception:
                 init(MEMORY_DB)
-            if "_mem" not in globals() or _mem is None:
+            try:
+                _mem.execute("SELECT 1")
+            except Exception:
                 _mem = sqlite3.connect(MEMORY_DB, check_same_thread=False)
                 _mem.execute("PRAGMA journal_mode=WAL")
         except Exception:
