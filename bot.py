@@ -1522,17 +1522,27 @@ def setup_economy(dp, db_path, owner_ids=()):
         await call.answer()
         await call.message.answer(f"Выбрано: {esc(asset['name'])} ({symbol}). Введи, на сколько монет хочешь купить (количество актива, например 0.01):")
 
-    @dp.message(F.text, lambda message: bool(message.from_user and message.from_user.id in invest_pending))
+    from aiogram.dispatcher.event.bases import SkipHandler
+
+    # Перехватываем текст на этом этапе и явно пропускаем дальше,
+    # если у пользователя нет незавершённой покупки.
+    @dp.message(F.text)
     async def invest_amount_dialog(message: Message):
+        if not message.from_user:
+            raise SkipHandler
         uid = message.from_user.id
-        symbol = invest_pending.pop(uid, None)
+        symbol = invest_pending.get(uid)
         if not symbol:
-            return
+            raise SkipHandler
         raw = (message.text or "").strip()
         if raw.startswith("/"):
-            invest_pending[uid] = symbol
-            await message.reply("Сначала введи количество актива числом, например 0.01. Для отмены отправь /cancel.")
+            if raw.lower().split("@", 1)[0] in ("/cancel",):
+                invest_pending.pop(uid, None)
+                await message.reply("Покупка отменена. Открой /invest, чтобы выбрать актив заново.")
+            else:
+                await message.reply("Сначала введи количество актива числом, например 0.01. Для отмены отправь /cancel.")
             return
+        invest_pending.pop(uid, None)
         await buy_market_asset(message, uid, symbol, raw)
 
     @dp.message(Command("investsell", "sellasset"))
