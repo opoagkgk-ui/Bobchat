@@ -1278,23 +1278,16 @@ def setup_economy(dp, db_path, owner_ids=()):
             for r in rows) +
             "\nПокупка: /invest BTC 0.01\nПродажа: /investsell BTC 0.01")
 
-    @dp.message(Command("invest", "buyasset"))
-    async def life_invest(message: Message, command: CommandObject):
-        if not message.from_user:
-            return
-        uid, _ = who(message)
-        parts = (command.args or "").split()
-        if len(parts) != 2:
-            await message.reply("Формат: /invest BTC 0.01")
-            return
-        symbol = parts[0].upper()
+    invest_pending = {}
+
+    async def buy_market_asset(message: Message, uid: int, symbol: str, raw_qty: str):
         try:
-            qty = float(parts[1].replace(",", "."))
+            qty = float(raw_qty.replace(",", "."))
         except ValueError:
             qty = 0
         asset = _conn.execute("SELECT price FROM eco_market_assets WHERE symbol=?", (symbol,)).fetchone()
         if not asset or qty <= 0 or qty > 1_000_000_000:
-            await message.reply("Неизвестный актив или неверное количество. Список: /рынок")
+            await message.reply("Неизвестный актив или неверное количество. Попробуй /invest")
             return
         cost = int(asset["price"] * qty)
         u = get_user(uid)
@@ -1311,6 +1304,56 @@ def setup_economy(dp, db_path, owner_ids=()):
                       (uid,symbol,new_qty,avg))
         _conn.commit()
         await message.reply(f"📊 Куплено {qty:g} {symbol} за {fmt(cost)}. Риск: цена может как вырасти, так и упасть.")
+
+    @dp.message(Command("invest", "buyasset"))
+    async def life_invest(message: Message, command: CommandObject):
+        if not message.from_user:
+            return
+        uid, _ = who(message)
+        parts = (command.args or "").split()
+        if len(parts) == 2:
+            await buy_market_asset(message, uid, parts[0].upper(), parts[1])
+            return
+        rows = _conn.execute("SELECT symbol,name,price FROM eco_market_assets ORDER BY symbol").fetchall()
+        buttons = [[InlineKeyboardButton(text=f"{r['symbol']} — {esc(r['name'])}", callback_data=f"invest_select:{uid}:{r['symbol']}")]
+                   for r in rows]
+        if not buttons:
+            await message.reply("Список активов пока пуст. Открой /рынок позже.")
+            return
+        await message.reply("📈 <b>Выбери акцию или криптовалюту для покупки:</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
+    @dp.callback_query(F.data.startswith("invest_select:"))
+    async def invest_select_cb(call: CallbackQuery):
+        parts = (call.data or "").split(":")
+        try:
+            uid = int(parts[1])
+            symbol = parts[2].upper()
+        except (IndexError, ValueError):
+            await call.answer()
+            return
+        if call.from_user.id != uid:
+            await call.answer("Это меню другого игрока.", show_alert=True)
+            return
+        asset = _conn.execute("SELECT name,price FROM eco_market_assets WHERE symbol=?", (symbol,)).fetchone()
+        if not asset:
+            await call.answer("Актив не найден.", show_alert=True)
+            return
+        invest_pending[uid] = symbol
+        await call.answer()
+        await call.message.answer(f"Выбрано: {esc(asset['name'])} ({symbol}). Введи, на сколько монет хочешь купить (количество актива, например 0.01):")
+
+    @dp.message(F.text, lambda message: bool(message.from_user and message.from_user.id in invest_pending))
+    async def invest_amount_dialog(message: Message):
+        uid = message.from_user.id
+        symbol = invest_pending.pop(uid, None)
+        if not symbol:
+            return
+        raw = (message.text or "").strip()
+        if raw.startswith("/"):
+            invest_pending[uid] = symbol
+            await message.reply("Сначала введи количество актива числом, например 0.01. Для отмены отправь /cancel.")
+            return
+        await buy_market_asset(message, uid, symbol, raw)
 
     @dp.message(Command("investsell", "sellasset"))
     async def life_invest_sell(message: Message, command: CommandObject):
