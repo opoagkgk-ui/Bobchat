@@ -548,7 +548,8 @@ def sell(uid, kind, key):
         if kind == "house":
             _settle(uid)
         value = int(table[key][1] * SELL_RATE)
-        _conn.execute("DELETE FROM eco_items WHERE uid=? AND kind=? AND key=?", (uid, kind, key))        _conn.execute("UPDATE eco_users SET cash=cash+? WHERE uid=?", (value, uid))
+        _conn.execute("DELETE FROM eco_items WHERE uid=? AND kind=? AND key=?", (uid, kind, key))
+        _conn.execute("UPDATE eco_users SET cash=cash+? WHERE uid=?", (value, uid))
         _conn.commit()
         return True, f"Продано: {table[key][0]} за {fmt(value)}."
 
