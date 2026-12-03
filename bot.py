@@ -16,10 +16,7 @@ import httpx
 # Экономика встроена в bot.py; отдельный модуль не требуется.
 """Экономика BobChat: работа, машины, дома, бизнесы, банк, казино.
 
-Подключается из bot.py одной строкой: INVEST_PENDING = {}
-
-
-setup_economy(dp, MEMORY_DB, OWNER_IDS)
+Подключается из bot.py одной строкой: setup_economy(dp, MEMORY_DB, OWNER_IDS)
 Кошелёк общий для всех чатов (по id пользователя), хранится в SQLite.
 """
 import html
@@ -3397,6 +3394,9 @@ async def music_callback(call: CallbackQuery):
 
 
 # ---------- Приветствия, антифлуд, триггеры и ИИ по ответу ----------
+
+INVEST_PENDING = {}
+
 
 setup_economy(dp, MEMORY_DB, OWNER_IDS)
 
