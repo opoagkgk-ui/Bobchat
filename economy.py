@@ -22,14 +22,21 @@ COLLECT_CAP_HOURS = 12   # доход копится не дольше 12 час
 BIZ_MAX_LEVEL = 5
 START_CASH = 1000
 
-# key: (название, нужно работ, мин, макс)
+# key: (название, нужно смен, мин, макс); порядок = сложность заданий
 JOBS = {
     "courier": ("Курьер", 0, 80, 140),
+    "promo": ("Промоутер", 8, 110, 190),
     "seller": ("Продавец", 15, 150, 250),
+    "barista": ("Бариста", 25, 200, 320),
     "driver": ("Водитель", 40, 250, 400),
+    "builder": ("Строитель", 60, 350, 550),
     "coder": ("Программист", 100, 500, 800),
+    "designer": ("Дизайнер", 140, 650, 1000),
     "doctor": ("Врач", 200, 900, 1400),
-    "boss": ("Директор", 400, 1500, 2400),
+    "lawyer": ("Юрист", 280, 1200, 1900),
+    "pilot": ("Пилот", 340, 1500, 2300),
+    "boss": ("Директор", 400, 2000, 3000),
+    "astro": ("Космонавт", 700, 3500, 5000),
 }
 # key: (название, цена, бонус к зарплате в %)
 CARS = {
@@ -53,11 +60,18 @@ HOUSE_YIELD = 0.012
 # key: (название, цена, доход в час на 1 уровне)
 BIZ = {
     "kiosk": ("Ларёк", 30_000, 1_200),
+    "carwash": ("Автомойка", 70_000, 2_800),
     "cafe": ("Кофейня", 150_000, 6_000),
+    "barber": ("Барбершоп", 300_000, 12_000),
     "shop": ("Магазин", 600_000, 24_000),
+    "gym": ("Фитнес-клуб", 1_200_000, 48_000),
     "rest": ("Ресторан", 2_500_000, 100_000),
+    "hotel": ("Отель", 5_000_000, 200_000),
     "plant": ("Завод", 12_000_000, 480_000),
+    "itstudio": ("IT-компания", 25_000_000, 1_000_000),
     "corp": ("Корпорация", 60_000_000, 2_400_000),
+    "bank": ("Банк", 150_000_000, 6_000_000),
+    "space": ("Космокомпания", 500_000_000, 20_000_000),
 }
 
 _lock = threading.RLock()
@@ -103,6 +117,11 @@ def init(path):
             uid INTEGER, kind TEXT, key TEXT, level INTEGER DEFAULT 1,
             PRIMARY KEY(uid, kind, key));
         """)
+        for col in ("title TEXT DEFAULT ''", "titles_seen TEXT DEFAULT ''"):
+            try:
+                _conn.execute("ALTER TABLE eco_users ADD COLUMN " + col)
+            except sqlite3.OperationalError:
+                pass
         _conn.commit()
 
 
@@ -191,7 +210,12 @@ def collect(uid):
         _settle(uid)
         _conn.commit()
         capped = " (достигнут лимит накопления)" if hours >= COLLECT_CAP_HOURS else ""
-        return True, f"💼 Собран доход: <b>{fmt(left_amount)}</b>{capped}\nДоход в час: {fmt(income_per_hour(uid))}"
+        text = f"💼 Собран доход: <b>{fmt(left_amount)}</b>{capped}\nДоход в час: {fmt(income_per_hour(uid))}"
+        if random.random() < EVENT_CHANCE_COLLECT:
+            ev = random_event(uid, max(left_amount // 4, 300))
+            if ev:
+                text += "\n\n" + ev
+        return True, _with_titles(uid, text)
 
 
 def daily(uid, name):
@@ -207,37 +231,235 @@ def daily(uid, name):
         _conn.execute("UPDATE eco_users SET cash=cash+?, earned=earned+?, last_daily=?, streak=? WHERE uid=?",
                       (reward, reward, now, streak, uid))
         _conn.commit()
-        return True, f"🎁 Ежедневная награда: <b>{fmt(reward)}</b>\nСерия: {streak} дн. (чем длиннее серия, тем больше награда)"
+        return True, _with_titles(uid, f"🎁 Ежедневная награда: <b>{fmt(reward)}</b>\nСерия: {streak} дн. (чем длиннее серия, тем больше награда)")
 
 
-def work(uid, name):
+_tasks = {}   # uid -> активное задание смены
+TASK_TIME = 90
+FAST_TIME = 12
+
+EVENT_CHANCE_WORK = 0.15
+EVENT_CHANCE_COLLECT = 0.10
+
+
+def _make_task(tier):
+    kind = random.choice(["math", "odd", "seq"])
+    if kind == "math":
+        if tier < 4:
+            a, b = random.randint(10, 60), random.randint(10, 60)
+            q, ans = f"{a} + {b}", a + b
+        elif tier < 8:
+            a, b = random.randint(6, 19), random.randint(6, 19)
+            q, ans = f"{a} × {b}", a * b
+        else:
+            a, b, c = random.randint(12, 29), random.randint(6, 19), random.randint(20, 99)
+            q, ans = f"{a} × {b} + {c}", a * b + c
+        opts = {ans}
+        while len(opts) < 3:
+            opts.add(ans + random.choice([-10, -2, -1, 1, 2, 10, 11, -11]))
+        opts = list(opts)
+        random.shuffle(opts)
+        return "Посчитай в уме: <b>" + q + "</b>", [str(o) for o in opts], opts.index(ans)
+    if kind == "odd":
+        pairs = [("🍎", "🍏"), ("🔵", "🟣"), ("🐶", "🐱"), ("⭐", "🌟"), ("🚗", "🚕"), ("🌲", "🌴"), ("😀", "😃")]
+        base, odd = random.choice(pairs)
+        n = 4 if tier < 6 else 5
+        idx = random.randrange(n)
+        opts = [odd if i == idx else base for i in range(n)]
+        return "Найди лишний значок, нажми на него:", opts, idx
+    start, step = random.randint(1, 9), random.randint(2, 9)
+    if tier >= 6:
+        seq = [start * (2 ** i) for i in range(4)]
+        ans = start * 16
+    else:
+        seq = [start + step * i for i in range(4)]
+        ans = start + step * 4
+    opts = {ans}
+    while len(opts) < 3:
+        opts.add(ans + random.choice([-3, -2, -1, 1, 2, 3, 5]))
+    opts = list(opts)
+    random.shuffle(opts)
+    return "Продолжи ряд: <b>" + ", ".join(map(str, seq)) + ", ?</b>", [str(o) for o in opts], opts.index(ans)
+
+
+def work_start(uid, name):
+    """Начать смену: возвращает (ok, текст, варианты кнопок или None)."""
     with _lock:
         u = get_user(uid, name)
         left = u["last_work"] + WORK_COOLDOWN - time.time()
         if left > 0:
-            return False, f"Ты ещё отдыхаешь после смены. Следующая через {fmt_time(left)}."
-        job = JOBS.get(u["job"], JOBS["courier"])
+            return False, f"Ты ещё отдыхаешь после смены. Следующая через {fmt_time(left)}.", None
         key = u["job"] if u["job"] in JOBS else "courier"
-        pay = random.randint(job[2], job[3])
-        bonus = car_bonus(uid)
-        pay = int(pay * (1 + bonus / 100))
-        tip = 0
-        if random.random() < 0.1:
-            tip = int(pay * random.uniform(0.2, 0.5))
-        total = pay + tip
-        _conn.execute("UPDATE eco_users SET cash=cash+?, earned=earned+?, last_work=?, works=works+1 WHERE uid=?",
-                      (total, total, time.time(), uid))
+        tier = list(JOBS).index(key)
+        text, opts, ans = _make_task(tier)
+        _conn.execute("UPDATE eco_users SET last_work=? WHERE uid=?", (time.time(), uid))
         _conn.commit()
-        text = f"💼 Смена окончена. Профессия: {job[0]}.\nЗаработано: <b>{fmt(pay)}</b>"
+        _tasks[uid] = {"ans": ans, "t": time.time(), "job": key}
+        return True, (f"💼 <b>Смена: {JOBS[key][0]}</b>\n{text}\n\n"
+                      f"Ответь за {FAST_TIME} с, чтобы получить премию. Время на смену: {TASK_TIME} с."), opts
+
+
+def work_answer(uid, idx):
+    with _lock:
+        task = _tasks.pop(uid, None)
+        if task is None:
+            return False, "Эта смена уже закончена. Начни новую: /work"
+        u = get_user(uid)
+        job = JOBS[task["job"]]
+        elapsed = time.time() - task["t"]
+        base = random.randint(job[2], job[3])
+        bonus = car_bonus(uid)
+        if elapsed > TASK_TIME:
+            pay_, note = int(base * 0.25), "⌛ Ты не успел, смена зачтена частично."
+        elif idx != task["ans"]:
+            pay_, note = int(base * 0.4), "❌ Ошибка в задании, оплата 40%."
+        elif elapsed <= FAST_TIME:
+            pay_, note = int(base * 1.3), "⚡ Быстро и без ошибок: премия +30%."
+        else:
+            pay_, note = base, "✅ Задание выполнено."
+        pay_ = int(pay_ * (1 + bonus / 100))
+        _conn.execute("UPDATE eco_users SET cash=cash+?, earned=earned+?, works=works+1 WHERE uid=?",
+                      (pay_, pay_, uid))
+        _conn.commit()
+        text = f"{note}\nПрофессия: {job[0]}. Заработано: <b>{fmt(pay_)}</b>"
         if bonus:
             text += f" (бонус машины +{bonus}%)"
-        if tip:
-            text += f"\nЧаевые: {fmt(tip)}"
-        nxt = [(k, v) for k, v in JOBS.items() if v[1] > u["works"] + 1]
+        nxt = [v for v in JOBS.values() if v[1] > u["works"] + 1]
         if nxt:
-            k, v = nxt[0]
-            text += f"\nДо профессии «{v[0]}»: {v[1] - u['works'] - 1} смен."
-        return True, text
+            text += f"\nДо профессии «{nxt[0][0]}»: {nxt[0][1] - u['works'] - 1} смен."
+        if random.random() < EVENT_CHANCE_WORK:
+            ev = random_event(uid, pay_)
+            if ev:
+                text += "\n\n" + ev
+        return True, _with_titles(uid, text)
+
+
+def random_event(uid, ref=300):
+    """Случайное событие жизни (внутри блокировки). Возвращает текст или None."""
+    u = dict(_conn.execute("SELECT * FROM eco_users WHERE uid=?", (uid,)).fetchone())
+    cars, houses, biz = _items(uid, "car"), _items(uid, "house"), _items(uid, "biz")
+    pool = ["wallet", "bonus", "viral", "tax"]
+    if cars:
+        pool.append("repair")
+    if houses:
+        pool.append("leak")
+    if biz:
+        pool += ["audit", "boom"]
+    ev = random.choice(pool)
+    ref = max(ref, 200)
+
+    def take(amount):
+        amount = int(min(amount, u["cash"]))
+        _conn.execute("UPDATE eco_users SET cash=cash-? WHERE uid=?", (amount, uid))
+        return amount
+
+    def give(amount):
+        _conn.execute("UPDATE eco_users SET cash=cash+?, earned=earned+? WHERE uid=?", (amount, amount, uid))
+        return amount
+
+    if ev == "wallet":
+        return f"🎉 Событие: ты нашёл на улице кошелёк. Внутри {fmt(give(ref * random.randint(2, 5)))}."
+    if ev == "bonus":
+        return f"🎉 Событие: начальство выписало премию {fmt(give(ref * random.randint(1, 3)))}."
+    if ev == "viral":
+        return f"🎉 Событие: твоё видео завирусилось, рекламодатели заплатили {fmt(give(ref * random.randint(3, 6)))}."
+    if ev == "tax":
+        amount = take(min(u["cash"] * 0.04, 200_000))
+        return f"📄 Событие: налоговая проверка, списано {fmt(amount)}." if amount else None
+    if ev == "repair":
+        k = max(cars, key=lambda x: CARS[x][1])
+        return f"🔧 Событие: поломка, ремонт {CARS[k][0]} обошёлся в {fmt(take(CARS[k][1] * 0.02))}."
+    if ev == "leak":
+        k = random.choice(list(houses))
+        return f"🚿 Событие: в доме «{HOUSES[k][0]}» прорвало трубу, ремонт {fmt(take(HOUSES[k][1] * 0.015))}."
+    if ev == "audit":
+        k = random.choice(list(biz))
+        return f"🧾 Событие: проверка в бизнесе «{BIZ[k][0]}», штраф {fmt(take(biz_invested(k, biz[k]) * 0.03))}."
+    if ev == "boom":
+        gain = income_per_hour(uid) * 3
+        return f"📈 Событие: резкий всплеск спроса, бизнес принёс ещё {fmt(give(gain))}."
+    return None
+
+
+# --------------------------------------------------------------- титулы
+# key: (название, описание, условие по статистике)
+TITLES = {
+    "rookie": ("Новичок", "стартовый титул", lambda s: True),
+    "worker": ("Работяга", "50 смен", lambda s: s["works"] >= 50),
+    "workaholic": ("Трудоголик", "300 смен", lambda s: s["works"] >= 300),
+    "legend": ("Легенда труда", "1000 смен", lambda s: s["works"] >= 1000),
+    "driver": ("Автовладелец", "купить машину", lambda s: s["cars"] >= 1),
+    "collector": ("Автоколлекционер", "4 машины", lambda s: s["cars"] >= 4),
+    "racer": ("Гонщик", "купить Lamborghini", lambda s: s["lambo"]),
+    "landlord": ("Домовладелец", "3 дома", lambda s: s["houses"] >= 3),
+    "king": ("Король замка", "купить замок", lambda s: s["castle"]),
+    "founder": ("Предприниматель", "открыть бизнес", lambda s: s["biz"] >= 1),
+    "tycoon": ("Магнат", "5 бизнесов", lambda s: s["biz"] >= 5),
+    "empire": ("Империя", "8 бизнесов", lambda s: s["biz"] >= 8),
+    "maxed": ("Перфекционист", "бизнес 5 уровня", lambda s: s["maxbiz"]),
+    "loyal": ("Верный", "серия наград 10 дней", lambda s: s["streak"] >= 10),
+    "rentier": ("Рантье", "доход 100 000 в час", lambda s: s["income"] >= 100_000),
+    "millionaire": ("Миллионер", "капитал 1 000 000", lambda s: s["nw"] >= 1_000_000),
+    "multi": ("Мультимиллионер", "капитал 10 000 000", lambda s: s["nw"] >= 10_000_000),
+    "billionaire": ("Миллиардер", "капитал 1 000 000 000", lambda s: s["nw"] >= 1_000_000_000),
+}
+
+
+def _stats(uid):
+    u = dict(_conn.execute("SELECT * FROM eco_users WHERE uid=?", (uid,)).fetchone())
+    cars, houses, biz = _items(uid, "car"), _items(uid, "house"), _items(uid, "biz")
+    return {
+        "works": u["works"], "streak": u["streak"], "cars": len(cars), "houses": len(houses),
+        "biz": len(biz), "lambo": "lambo" in cars, "castle": "castle" in houses,
+        "maxbiz": any(lv >= BIZ_MAX_LEVEL for lv in biz.values()),
+        "income": income_per_hour(uid),
+        "nw": u["cash"] + u["bank"] + assets_value(uid),
+    }
+
+
+def unlocked_titles(uid):
+    with _lock:
+        s = _stats(uid)
+        return [k for k, (_, _, cond) in TITLES.items() if cond(s)]
+
+
+def _with_titles(uid, text):
+    """Добавить в текст сообщение о новых титулах (внутри блокировки)."""
+    row = _conn.execute("SELECT titles_seen FROM eco_users WHERE uid=?", (uid,)).fetchone()
+    seen = set(filter(None, (row["titles_seen"] or "").split(",")))
+    now = set(unlocked_titles(uid))
+    new = [k for k in TITLES if k in now and k not in seen]
+    if not new:
+        return text
+    if not seen:                       # первая проверка: не засыпаем стартовыми
+        new_show = [k for k in new if k != "rookie"]
+    else:
+        new_show = new
+    _conn.execute("UPDATE eco_users SET titles_seen=? WHERE uid=?", (",".join(sorted(now)), uid))
+    _conn.commit()
+    if new_show:
+        text += "\n\n🏅 Новый титул: " + ", ".join(f"<b>{TITLES[k][0]}</b>" for k in new_show) + " (/titles)"
+    return text
+
+
+def set_title(uid, key):
+    with _lock:
+        get_user(uid)
+        if key not in TITLES or key not in unlocked_titles(uid):
+            return False, "Этот титул ещё не открыт."
+        _conn.execute("UPDATE eco_users SET title=? WHERE uid=?", (key, uid))
+        _conn.commit()
+        return True, f"Теперь у тебя титул «{TITLES[key][0]}»."
+
+
+def title_of(uid):
+    with _lock:
+        row = _conn.execute("SELECT title FROM eco_users WHERE uid=?", (uid,)).fetchone()
+        k = row["title"] if row else ""
+        if k in TITLES and k in unlocked_titles(uid):
+            return TITLES[k][0]
+        best = [t for t in unlocked_titles(uid) if t != "rookie"]
+        return TITLES[best[-1]][0] if best else TITLES["rookie"][0]
 
 
 def set_job(uid, key):
@@ -271,7 +493,7 @@ def buy(uid, kind, key):
             _conn.execute("UPDATE eco_users SET cash=cash-? WHERE uid=?", (cost, uid))
             _conn.execute("UPDATE eco_items SET level=level+1 WHERE uid=? AND kind='biz' AND key=?", (uid, key))
             _conn.commit()
-            return True, f"⬆️ {BIZ[key][0]} улучшен до уровня {lv + 1}. Доход: {fmt(biz_income_hour(key, lv + 1))} в час."
+            return True, _with_titles(uid, f"⬆️ {BIZ[key][0]}: уровень {lv + 1}. Доход: {fmt(biz_income_hour(key, lv + 1))} в час.")
         if key in owned:
             return False, "Это у тебя уже есть."
         if u["cash"] < price:
@@ -283,7 +505,7 @@ def buy(uid, kind, key):
         if kind in ("house", "biz"):
             _conn.execute("UPDATE eco_users SET last_collect=? WHERE uid=?", (time.time(), uid))
         _conn.commit()
-        return True, f"✅ Куплено: {table[key][0]} за {fmt(price)}."
+        return True, _with_titles(uid, f"✅ Куплено: {table[key][0]} за {fmt(price)}.")
 
 
 def sell(uid, kind, key):
@@ -445,7 +667,7 @@ def net_worth(uid):
 def top(limit=10):
     with _lock:
         rows = _conn.execute("SELECT uid, name FROM eco_users").fetchall()
-        data = [(net_worth(r["uid"]), r["name"] or str(r["uid"])) for r in rows]
+        data = [(net_worth(r["uid"]), (r["name"] or str(r["uid"])) + " · " + title_of(r["uid"])) for r in rows]
     data.sort(reverse=True)
     return data[:limit]
 
@@ -459,7 +681,7 @@ def profile_text(uid, name):
         pending, _ = _pending(uid, u)
         job = JOBS.get(u["job"], JOBS["courier"])
         lines = [
-            f"💰 <b>{esc(name)}</b>",
+            f"💰 <b>{esc(name)}</b> · {title_of(uid)}",
             f"Наличные: {fmt(u['cash'])}",
             f"Банк: {fmt(u['bank'])}",
             f"Чистый капитал: {fmt(u['cash'] + u['bank'] + assets_value(uid))}",
@@ -499,7 +721,7 @@ def setup(dp, db_path, owner_ids=()):
         return ("🏪 <b>Магазин и город</b>\nВыбери раздел:", kb([
             [("💼 Работа", f"eco:jobs:{uid}"), ("🚗 Машины", f"eco:cars:{uid}")],
             [("🏠 Дома", f"eco:houses:{uid}"), ("🏢 Бизнес", f"eco:biz:{uid}")],
-            [("🎒 Имущество", f"eco:inv:{uid}")],
+            [("🎒 Имущество", f"eco:inv:{uid}"), ("🏅 Титулы", f"eco:titles:{uid}")],
         ]))
 
     def view(uid, section):
@@ -550,6 +772,18 @@ def setup(dp, db_path, owner_ids=()):
             text = (f"🏢 <b>Бизнес</b>\n{head}Прибыль копится до {COLLECT_CAP_HOURS} часов, "
                     f"забирай её командой /collect. Каждый уровень даёт +50% дохода.\n\n" + "\n".join(lines))
             return text, kb(rows + [back])
+        if section == "titles":
+            got = unlocked_titles(uid)
+            cur = title_of(uid)
+            lines, rows = [], []
+            for k, (n, desc, _) in TITLES.items():
+                if k in got:
+                    lines.append(f"{'⭐' if n == cur else '✅'} <b>{n}</b>: {desc}")
+                    rows.append([(("⭐ " if n == cur else "") + n, f"eco:title:{uid}:{k}")])
+                else:
+                    lines.append(f"🔒 {n}: {desc}")
+            return (f"🏅 <b>Титулы</b>\nОткрыто: {len(got)} из {len(TITLES)}. Нажми на открытый титул, чтобы надеть его "
+                    "(он виден в профиле и в /rich).\n\n" + "\n".join(lines)), kb(rows + [back])
         if section == "inv":
             rows = []
             for k in items(uid, "car"):
@@ -591,7 +825,20 @@ def setup(dp, db_path, owner_ids=()):
         if not message.from_user:
             return
         uid, name = who(message)
-        await message.reply(work(uid, name)[1])
+        ok, text, opts = work_start(uid, name)
+        if not ok:
+            await message.reply(text)
+            return
+        await message.reply(text, reply_markup=kb([[(o, f"eco:wk:{uid}:{i}") for i, o in enumerate(opts)]]))
+
+    @dp.message(Command("titles", "title"))
+    async def titles_cmd(message: Message):
+        if not message.from_user:
+            return
+        uid, name = who(message)
+        get_user(uid, name)
+        text, markup = view(uid, "titles")
+        await message.reply(text, reply_markup=markup)
 
     @dp.message(Command("jobs", "job"))
     async def jobs_cmd(message: Message):
@@ -722,7 +969,21 @@ def setup(dp, db_path, owner_ids=()):
         if act == "hub":
             text, markup = hub(uid)
             await edit(call, text, markup)
-        elif act in ("jobs", "cars", "houses", "biz", "inv"):
+        elif act == "wk" and len(parts) > 3:
+            ok, msg = work_answer(uid, int(parts[3]) if parts[3].isdigit() else -1)
+            try:
+                await call.message.edit_text(msg, reply_markup=None)
+            except TelegramBadRequest:
+                pass
+            await call.answer()
+            return
+        elif act == "title" and len(parts) > 3:
+            ok, msg = set_title(uid, parts[3])
+            await call.answer(msg, show_alert=not ok)
+            text, markup = view(uid, "titles")
+            await edit(call, text, markup)
+            return
+        elif act in ("jobs", "cars", "houses", "biz", "inv", "titles"):
             text, markup = view(uid, act)
             await edit(call, text, markup)
         elif act == "job" and len(parts) > 3:
