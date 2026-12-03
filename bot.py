@@ -1078,7 +1078,7 @@ def setup_economy(dp, db_path, owner_ids=()):
             "\nДоход: " + fmt(income) + "/ч" +
             ("\nРиск проверок, штрафа, розыска и закрытия повышен." if illegal else "\nЛицензия действует 7 дней."))
 
-    @dp.message(Command("bizstatus", "bizdocs"))
+    @dp.message(Command("bizstatus", "bizdocs", "police", "полиция"))
     async def life_biz_status(message: Message):
         if not message.from_user:
             return
@@ -1099,9 +1099,11 @@ def setup_economy(dp, db_path, owner_ids=()):
             elif b["active"] and not b["legal"] and now >= b["docs_until"]:
                 if random.random() < 0.25:
                     fine = max(1000, int(b["price"] * random.uniform(0.08,0.22)))
-                    _conn.execute("UPDATE eco_custom_biz SET active=0 WHERE id=?", (b["id"],))
-                    _conn.execute("UPDATE eco_life SET last_tax=last_tax WHERE uid=?", (uid,))
-                    output.append("🚔 Проверка закрыла " + esc(b["name"]) + ". Штраф " + fmt(fine) + ".")
+                    u = get_user(uid)
+                    paid = min(u["cash"], fine)
+                    _conn.execute("UPDATE eco_users SET cash=cash-? WHERE uid=?", (paid, uid))
+                    _conn.execute("UPDATE eco_custom_biz SET active=0,tax_due=tax_due+? WHERE id=?", (fine-paid, b["id"]))
+                    output.append("🚔 Полиция закрыла " + esc(b["name"]) + ". Штраф " + fmt(fine) + "; списано " + fmt(paid) + ", остаток в долге.")
                 else:
                     _conn.execute("UPDATE eco_custom_biz SET docs_until=? WHERE id=?", (now+86400,b["id"]))
                     output.append("🕵️ Проверка " + esc(b["name"]) + ": пока удалось избежать закрытия.")
