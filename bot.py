@@ -1492,7 +1492,11 @@ def setup_economy(dp, db_path, owner_ids=()):
         uid, _ = who(message)
         parts = (command.args or "").split()
         if len(parts) == 2:
-            await buy_market_asset(message, uid, parts[0].upper(), parts[1])
+            try:
+                await buy_market_asset(message, uid, parts[0].upper(), parts[1])
+            except Exception:
+                log.exception("Direct market purchase failed")
+                await message.reply("❌ Ошибка при покупке актива. Попробуй ещё раз; подробности записаны в лог.")
             return
         rows = _conn.execute("SELECT symbol,name,price FROM eco_market_assets ORDER BY symbol").fetchall()
         buttons = [[InlineKeyboardButton(text=f"{r['symbol']} — {esc(r['name'])}", callback_data=f"invest_select:{uid}:{r['symbol']}")]
@@ -3576,7 +3580,11 @@ async def text_router(message: Message):
             await message.reply("Количество должно быть больше нуля. Попробуй ещё раз.")
             return
         INVEST_PENDING.pop(uid, None)
-        await purchase_handler(message, uid, symbol, text)
+        try:
+            await purchase_handler(message, uid, symbol, text)
+        except Exception:
+            log.exception("Interactive market purchase failed")
+            await message.reply("❌ Ошибка при покупке актива. Попробуй /invest ещё раз; подробности записаны в лог.")
         return
 
     add_xp(uid, 1)
