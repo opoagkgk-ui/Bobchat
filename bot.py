@@ -2751,7 +2751,7 @@ async def music_callback(call: CallbackQuery):
 
 # ---------- Приветствия, антифлуд, триггеры и ИИ по ответу ----------
 
-economy.setup(dp, MEMORY_DB, OWNER_IDS)
+setup_economy(dp, MEMORY_DB, OWNER_IDS)
 
 
 @dp.message(F.new_chat_members)
