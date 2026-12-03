@@ -3437,8 +3437,7 @@ async def restore_done_cmd(message: Message):
         # Имена sidecar-файлов должны точно соответствовать имени основной базы.
         shutil.copy2(files["db"], staged_db)
         shutil.copy2(files["wal"], staged_db + "-wal")
-        if "shm" in files:
-            shutil.copy2(files["shm"], staged_db + "-shm")
+        # -shm — временный индекс блокировок SQLite; он пересоздаётся автоматически.
 
         source = sqlite3.connect(staged_db, timeout=30)
         check = source.execute("PRAGMA integrity_check").fetchone()
