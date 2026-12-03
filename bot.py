@@ -12,6 +12,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 
 import httpx
+import economy
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatMemberStatus, ChatType, ParseMode
@@ -444,6 +445,15 @@ async def help_cmd(message: Message):
         "/roast — шуточная прожарка; /compliment — комплимент\n"
         "/fact /animal /profile /top — факты, животные, профиль и рейтинг\n"
         "Также работают фразы «мой факт», «моё животное» и «Бобчат, ...».\n\n"
+        "<b>💰 Экономика</b>\n"
+        "/balance — кошелёк и имущество; /daily — ежедневная награда\n"
+        "/work — смена (раз в 30 минут); /jobs — профессии\n"
+        "/shop — магазин: машины, дома, бизнес; /inv — имущество и продажа\n"
+        "/collect — забрать доход от домов и бизнеса\n"
+        "/dep /withdraw сумма — банк (защита от ограбления)\n"
+        "/pay сумма — перевод ответом на сообщение (комиссия 5%)\n"
+        "/rob — ограбление ответом на сообщение; /bet сумма; /slots сумма\n"
+        "/rich — самые богатые\n\n"
         "<b>🎵 Музыка</b>\n"
         "/music название — поиск трека на SoundCloud; выбери результат кнопкой.\n"
         "/music ссылка — поиск трека по ссылке на музыкальный сервис.\n\n"
@@ -1579,6 +1589,9 @@ async def music_callback(call: CallbackQuery):
 
 
 # ---------- Приветствия, антифлуд, триггеры и ИИ по ответу ----------
+
+economy.setup(dp, MEMORY_DB, OWNER_IDS)
+
 
 @dp.message(F.new_chat_members)
 async def welcome_new_members(message: Message):
