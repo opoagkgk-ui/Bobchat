@@ -1342,11 +1342,76 @@ def setup_economy(dp, db_path, owner_ids=()):
         _conn.commit()
         await message.reply("🧾 Налоги оплачены: " + fmt(total))
 
+    police_pending = {}
+
+    async def resolve_police_check(bot, uid, biz_id, documents_shown):
+        b = _conn.execute("SELECT * FROM eco_custom_biz WHERE id=? AND uid=?", (biz_id,uid)).fetchone()
+        if not b or not b["active"]:
+            return
+        now = time.time()
+        notice = ""
+        if b["legal"]:
+            if documents_shown:
+                fee = 0 if b["auto_docs"] else max(500, int(b["price"] * 0.025))
+                _conn.execute(
+                    "UPDATE eco_custom_biz SET docs_until=?,tax_due=tax_due+?,next_police=? WHERE id=?",
+                    (now+7*86400, fee, random_police_time(False,now), biz_id))
+                notice = "✅ Документы приняты. Лицензия действует ещё 7 дней." + (
+                    " Сбор: " + fmt(fee) if fee else " Автопоказ сработал без сбора.")
+            else:
+                fee = max(1000, int(b["price"] * 0.05))
+                _conn.execute(
+                    "UPDATE eco_custom_biz SET tax_due=tax_due+?,docs_until=?,next_police=? WHERE id=?",
+                    (fee, now+7*86400, random_police_time(False,now), biz_id))
+                notice = "⚠️ Документы вовремя не показаны. Начислен штраф " + fmt(fee) + "."
+        else:
+            if random.random() < 0.25:
+                fine = max(1000, int(b["price"] * random.uniform(0.08,0.22)))
+                user = get_user(uid)
+                paid = min(user["cash"], fine)
+                _conn.execute("UPDATE eco_users SET cash=cash-? WHERE uid=?", (paid,uid))
+                _conn.execute(
+                    "UPDATE eco_custom_biz SET active=0,tax_due=tax_due+?,next_police=0 WHERE id=?",
+                    (fine-paid,biz_id))
+                notice = "🚔 Бизнес «" + esc(b["name"]) + "» закрыт полицией. Штраф " + fmt(fine) + "."
+            else:
+                _conn.execute("UPDATE eco_custom_biz SET next_police=? WHERE id=?",
+                              (random_police_time(True,now),biz_id))
+                notice = "🕵️ Проверка прошла: бизнес пока не закрыли. Но следующая проверка может быть внезапной."
+        _conn.commit()
+        try:
+            await bot.send_message(uid, "🚔 <b>Результат проверки</b>\n" + notice)
+        except Exception:
+            log.info("Не удалось отправить результат проверки пользователю %s", uid)
+
+    @dp.callback_query(F.data.startswith("police_show:"))
+    async def police_show_documents(call: CallbackQuery):
+        if not call.from_user:
+            await call.answer()
+            return
+        try:
+            biz_id = int((call.data or "").split(":",1)[1])
+        except (ValueError, IndexError):
+            await call.answer()
+            return
+        pending = police_pending.get(biz_id)
+        if not pending or pending["uid"] != call.from_user.id:
+            await call.answer("Проверка уже завершена или это не твой бизнес.", show_alert=True)
+            return
+        police_pending.pop(biz_id, None)
+        await call.answer("Документы переданы полиции.")
+        await resolve_police_check(call.bot, call.from_user.id, biz_id, True)
+
     async def economy_background(bot):
         while True:
             try:
                 now = time.time()
                 moscow = datetime.fromtimestamp(now, timezone(timedelta(hours=3)))
+                # Если игрок не показал документы за 5 минут, проверка считается проваленной.
+                for biz_id, pending in list(police_pending.items()):
+                    if pending["expires"] <= now:
+                        police_pending.pop(biz_id, None)
+                        await resolve_police_check(bot, pending["uid"], biz_id, False)
                 # Ежедневные налоги и автоматические проверки документов.
                 due = _conn.execute(
                     "SELECT * FROM eco_custom_biz WHERE active=1 AND (next_police<=? OR last_tax<=?)",
@@ -1370,35 +1435,28 @@ def setup_economy(dp, db_path, owner_ids=()):
                             notices.append("Начислен налог: " + fmt(tax) + ". Оплатить: /biztax.")
                         _conn.execute("UPDATE eco_custom_biz SET last_tax=? WHERE id=?", (now,b["id"]))
                     if b["next_police"] <= now:
-                        # Легальные проверки только в дневное окно по Москве; нелегальные — круглосуточно.
+                        # Легальная полиция работает 11:00–20:00 МСК; нелегальная может приехать ночью.
                         if b["legal"] and not (11 <= moscow.hour < 20):
-                            next_check = random_police_time(False, now)
-                            _conn.execute("UPDATE eco_custom_biz SET next_police=? WHERE id=?", (next_check,b["id"]))
-                        else:
-                            if b["legal"] and b["auto_docs"]:
-                                _conn.execute("UPDATE eco_custom_biz SET docs_until=?,next_police=? WHERE id=?",
-                                              (now+7*86400,random_police_time(False,now),b["id"]))
-                                notices.append("Автопоказ документов сработал: лицензия продлена.")
-                            elif b["legal"]:
-                                fee = max(500, int(b["price"] * 0.025))
-                                _conn.execute("UPDATE eco_custom_biz SET docs_until=?,tax_due=tax_due+?,next_police=? WHERE id=?",
-                                              (now+7*86400,fee,random_police_time(False,now),b["id"]))
-                                notices.append("Полиция проверила документы; лицензия продлена, сбор " + fmt(fee) + ".")
-                            else:
-                                if random.random() < 0.25:
-                                    fine = max(1000, int(b["price"] * random.uniform(0.08,0.22)))
-                                    user = get_user(uid)
-                                    paid = min(user["cash"],fine)
-                                    _conn.execute("UPDATE eco_users SET cash=cash-? WHERE uid=?", (paid,uid))
-                                    _conn.execute("UPDATE eco_custom_biz SET active=0,tax_due=tax_due+?,next_police=0 WHERE id=?",
-                                                  (fine-paid,b["id"]))
-                                    notices.append("🚔 Полиция закрыла нелегальный бизнес «" + esc(b["name"]) +
-                                                   "». Штраф " + fmt(fine) + ".")
-                                else:
-                                    _conn.execute("UPDATE eco_custom_biz SET next_police=? WHERE id=?",
-                                                  (random_police_time(True,now),b["id"]))
-                                    notices.append("🚔 Полиция проверила «" + esc(b["name"]) +
-                                                   "», но пока не нашла оснований для закрытия.")
+                            _conn.execute("UPDATE eco_custom_biz SET next_police=? WHERE id=?",
+                                          (random_police_time(False,now),b["id"]))
+                        elif b["legal"] and b["auto_docs"]:
+                            await resolve_police_check(bot,uid,b["id"],True)
+                        elif b["id"] not in police_pending:
+                            police_pending[b["id"]] = {"uid":uid,"expires":now+300}
+                            _conn.execute("UPDATE eco_custom_biz SET next_police=? WHERE id=?",
+                                          (now+360,b["id"]))
+                            keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+                                InlineKeyboardButton(text="📄 Показать документы",callback_data=f"police_show:{b['id']}")
+                            ]])
+                            try:
+                                await bot.send_message(
+                                    uid,
+                                    "🚔 <b>Полиция приехала!</b>\nПроверяют бизнес «" + esc(b["name"]) +
+                                    "». У тебя 5 минут, чтобы показать документы.",
+                                    reply_markup=keyboard
+                                )
+                            except Exception:
+                                police_pending.pop(b["id"],None)
                     _conn.commit()
                     if notices:
                         try:
