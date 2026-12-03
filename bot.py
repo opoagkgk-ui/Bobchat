@@ -783,7 +783,7 @@ def setup_economy(dp, db_path, owner_ids=()):
                 mark = "✅ " if u["job"] == k else ("" if ok else "🔒 ")
                 lines.append(f"{mark}<b>{n}</b>: {lo}–{hi} за смену; нужно смен: {need}")
                 rows.append([(f"{mark}{n}", f"eco:job:{uid}:{k}")])
-            text = f"💼 <b>Работа</b>\n{head}Смен отработано: {u['works']}. Команда /work (раз в 30 минут).\n\n" + "\n".join(lines)
+            text = f"💼 <b>Работа</b>\n{head}Смен отработано: {u['works']}. Команда /work (раз в 5 минут); /gig — быстрая подработка раз в 90 секунд.\n\n" + "\n".join(lines)
             return text, kb(rows + [back])
         if section == "cars":
             owned = items(uid, "car")
@@ -1075,7 +1075,7 @@ def setup_economy(dp, db_path, owner_ids=()):
         _conn.commit()
         await message.reply("Бизнес создан: <b>" + esc(title) + "</b>\nТип: " + esc(kind) +
             (" · нелегальный ⚠️" if illegal else " · легальный ✅") + "\nЦена по рынку: " + fmt(price) +
-            "\nДоход: " + fmt(income) + "/ч" +
+            "\nОценка рынка учла тип бизнеса, спрос и район города." + "\nДоход: " + fmt(income) + "/ч" +
             ("\nНелегальный бизнес: доход +20%, но полиция может оштрафовать или закрыть его. Проверка: /police." if illegal else "\nЛицензия действует 7 дней. Проверка документов: /police."))
 
     @dp.message(Command("bizstatus", "bizdocs", "police", "полиция"))
@@ -1640,7 +1640,7 @@ async def help_cmd(message: Message):
         "Также работают фразы «мой факт», «моё животное» и «Бобчат, ...».\n\n"
         "<b>💰 Экономика</b>\n"
         "/balance — кошелёк и имущество; /daily — ежедневная награда\n"
-        "/work — смена с мини-заданием (раз в 30 минут); /jobs — 13 профессий\n/titles — титулы за достижения\n"
+        "/work — смена с мини-заданием (раз в 5 минут); /gig — подработка раз в 90 секунд; /jobs — 13 профессий\n/titles — титулы за достижения\n"
         "/shop — магазин: машины, дома, бизнес; /inv — имущество и продажа\n"
         "/collect — забрать доход от домов и бизнеса\n"
         "/dep /withdraw сумма — банк (защита от ограбления)\n"
