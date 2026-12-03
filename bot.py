@@ -1044,21 +1044,39 @@ def setup_economy(dp, db_path, owner_ids=()):
             "\n".join(k + ": доход ×" + str(v[0]) + ", переезд " + fmt(v[1]) for k,v in CITIES.items()) +
             "\nПереезд: /city Центр")
 
+    def classify_custom_business(title):
+        """Определяет игровой тип и законность по названию бизнеса."""
+        name = title.lower().replace("ё", "е")
+        illegal_words = ("нарко", "наркот", "кокаин", "героин", "контрабанд", "оруж", "проституц", "подполь", "краден")
+        if any(word in name for word in illegal_words):
+            if any(word in name for word in ("нарко", "наркот", "кокаин", "героин")):
+                return "контрабанда", True
+            if "подполь" in name:
+                return "подпольный клуб", True
+            return "контрабанда", True
+        if any(word in name for word in ("клуб", "ночн")):
+            return "ночной клуб", False
+        if any(word in name for word in ("it", "айти", "программ", "софт", "тех")):
+            return "it", False
+        if any(word in name for word in ("достав", "курьер", "логист")):
+            return "доставка", False
+        if any(word in name for word in ("завод", "фабрик", "производ")):
+            return "производство", False
+        if any(word in name for word in ("кафе", "ресторан", "кофейн", "пицц", "бургер", "пекар")):
+            return "кафе", False
+        return "магазин", False
+
     @dp.message(Command("bizcreate"))
     async def life_biz_create(message: Message, command: CommandObject):
         if not message.from_user:
             return
         uid, name = who(message)
         get_user(uid, name)
-        parts = (command.args or "").split("|")
-        if len(parts) < 2:
-            await message.reply("Формат: /bizcreate Название | тип | легальный/нелегальный\nТипы: " + ", ".join(CUSTOM_TYPES))
+        title = (command.args or "").strip()[:40]
+        if not title:
+            await message.reply("Напиши только название бизнеса. Например: /bizcreate Кафе у дома или /bizcreate Нарко-шоп")
             return
-        title, kind = parts[0].strip()[:40], parts[1].strip().lower()
-        illegal = len(parts) > 2 and parts[2].strip().lower() in ("нелегальный", "нелегально", "illegal")
-        if not title or kind not in CUSTOM_TYPES:
-            await message.reply("Неверное название или тип. Пример: /bizcreate Кофе у дома | кафе | легальный")
-            return
+        kind, illegal = classify_custom_business(title)
         base_price, base_income = CUSTOM_TYPES[kind]
         market = random.uniform(0.82, 1.22) * CITIES.get(life(uid)["city"], (1.0,0))[0]
         price, income = int(base_price * market), int(base_income * market)
