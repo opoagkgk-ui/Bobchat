@@ -148,6 +148,12 @@ def init(path):
         CREATE TABLE IF NOT EXISTS eco_market_holdings(
             uid INTEGER NOT NULL, symbol TEXT NOT NULL, quantity REAL NOT NULL DEFAULT 0,
             avg_price REAL NOT NULL DEFAULT 0, PRIMARY KEY(uid,symbol));
+        CREATE TABLE IF NOT EXISTS eco_custom_coins(
+            symbol TEXT PRIMARY KEY, creator_uid INTEGER NOT NULL, supply REAL NOT NULL,
+            reserve_cash REAL NOT NULL, reserve_tokens REAL NOT NULL, created REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS eco_loans(
+            uid INTEGER PRIMARY KEY, remaining INTEGER NOT NULL, due_at REAL NOT NULL,
+            last_fee_at REAL NOT NULL, created REAL NOT NULL);
         """)
         migrations = (
             "title TEXT DEFAULT ''", "titles_seen TEXT DEFAULT ''",
@@ -1273,10 +1279,164 @@ def setup_economy(dp, db_path, owner_ids=()):
     @dp.message(Command("рынок", "stocks", "биржа"))
     async def life_market(message: Message):
         rows = _conn.execute("SELECT symbol,name,price FROM eco_market_assets ORDER BY symbol").fetchall()
-        await message.reply("📈 <b>Биржа BobChat</b>\n" + "\n".join(
+        coins = _conn.execute("SELECT symbol,supply,price FROM eco_custom_coins JOIN eco_market_assets USING(symbol) ORDER BY symbol").fetchall()
+        text = "📈 <b>Биржа BobChat</b>\n" + "\n".join(
             f"<b>{r['symbol']}</b> — {esc(r['name'])}: {fmt(round(r['price']))}"
-            for r in rows) +
-            "\nПокупка: /invest BTC 0.01\nПродажа: /investsell BTC 0.01")
+            for r in rows)
+        if coins:
+            text += "\n\n🪙 <b>Коины игроков</b>\n" + "\n".join(
+                f"{r['symbol']}: цена {r['price']:.4f} | капитализация {fmt(r['price'] * r['supply'])}"
+                for r in coins)
+        text += "\n\nПокупка: /invest BTC 0.01\nПродажа: /investsell BTC 0.01"
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🪙 Создать свой коин — 20 000", callback_data=f"coin_create:{message.from_user.id}")
+        ]])
+        await message.reply(text, reply_markup=keyboard)
+
+    coin_creation = {}
+
+    @dp.callback_query(F.data.startswith("coin_create:"))
+    async def coin_create_cb(call: CallbackQuery):
+        try:
+            uid = int((call.data or "").split(":")[1])
+        except (IndexError, ValueError):
+            await call.answer()
+            return
+        if call.from_user.id != uid:
+            await call.answer("Это меню другого игрока.", show_alert=True)
+            return
+        user = get_user(uid)
+        if user["cash"] < 20000:
+            await call.answer("Для создания коина нужно 20 000 монет.", show_alert=True)
+            return
+        coin_creation[uid] = {"step": "name"}
+        await call.answer()
+        await call.message.answer("🪙 Введи название своего коина (от 3 до 24 символов).")
+
+    @dp.message(F.text, lambda m: bool(m.from_user and m.from_user.id in coin_creation))
+    async def coin_creation_dialog(message: Message):
+        uid = message.from_user.id
+        state = coin_creation.get(uid)
+        if not state:
+            return
+        value = (message.text or "").strip()
+        if value.startswith("/"):
+            await message.reply("Заверши создание коина или введи обычный текст.")
+            return
+        if state["step"] == "name":
+            if not 3 <= len(value) <= 24:
+                await message.reply("Название должно быть от 3 до 24 символов. Введи ещё раз.")
+                return
+            state["name"] = value
+            state["step"] = "symbol"
+            await message.reply("Теперь введи тикер коина: 2–8 латинских букв или цифр (например MOON).")
+            return
+        symbol = value.upper()
+        if not re.fullmatch(r"[A-Z0-9]{2,8}", symbol):
+            await message.reply("Тикер должен содержать 2–8 латинских букв или цифр.")
+            return
+        if _conn.execute("SELECT 1 FROM eco_market_assets WHERE symbol=?", (symbol,)).fetchone():
+            await message.reply("Такой тикер уже занят. Введи другой.")
+            return
+        user = get_user(uid)
+        if user["cash"] < 20000:
+            coin_creation.pop(uid, None)
+            await message.reply("Недостаточно монет: создание стоит 20 000.")
+            return
+        # Взнос создателя становится заблокированной стартовой ликвидностью.
+        _conn.execute("UPDATE eco_users SET cash=cash-20000 WHERE uid=?", (uid,))
+        _conn.execute("INSERT INTO eco_market_assets(symbol,name,price,updated) VALUES(?,?,1,?)",
+                      (symbol,state["name"],time.time()))
+        _conn.execute("INSERT INTO eco_custom_coins(symbol,creator_uid,supply,reserve_cash,reserve_tokens,created) VALUES(?,?,?,?,?,?)",
+                      (symbol,uid,20000,20000,20000,time.time()))
+        _conn.commit()
+        coin_creation.pop(uid, None)
+        await message.reply(
+            f"🪙 <b>Коин {esc(state['name'])} ({symbol}) создан!</b>\n"
+            "Стартовая цена: 1 монета. Капитализация: 20 000.\n"
+            "Твои 20 000 внесены в стартовый пул ликвидности и заблокированы — это не покупка, их нельзя сразу забрать.\n"
+            "Торговля: /invest и /investsell."
+        )
+
+    @dp.message(Command("credit", "кредит"))
+    async def credit_cmd(message: Message, command: CommandObject):
+        if not message.from_user:
+            return
+        uid, _ = who(message)
+        now = time.time()
+        loan = _conn.execute("SELECT * FROM eco_loans WHERE uid=?", (uid,)).fetchone()
+        if loan:
+            days_late = int(max(0, now - loan["due_at"]) // 86400)
+            if days_late:
+                days_charged = int(max(0, now - loan["last_fee_at"]) // 86400)
+                if days_charged:
+                    fee = max(1, int(loan["remaining"] * 0.01 * days_charged))
+                    _conn.execute("UPDATE eco_loans SET remaining=remaining+?,last_fee_at=? WHERE uid=?",
+                                  (fee,loan["last_fee_at"] + days_charged*86400,uid))
+                    _conn.commit()
+                    loan = _conn.execute("SELECT * FROM eco_loans WHERE uid=?", (uid,)).fetchone()
+            await message.reply(
+                f"🏦 <b>Твой кредит</b>\nОсталось вернуть: {fmt(loan['remaining'])}\n"
+                f"Срок: {'просрочен' if now > loan['due_at'] else 'ещё ' + str(max(0, int((loan['due_at']-now)/86400))) + ' дн.'}\n"
+                "Погашение: /creditpay сумма"
+            )
+            return
+        parts = (command.args or "").split()
+        if not parts:
+            await message.reply("🏦 Кредитная система\nМожно взять от 1 000 до 50 000 монет.\n"
+                                "Ставка: 15% за 7 дней. Один активный кредит на игрока.\n"
+                                "Команда: /credit 10000")
+            return
+        try:
+            amount = int(parts[0])
+        except ValueError:
+            amount = 0
+        if not 1000 <= amount <= 50000:
+            await message.reply("Сумма кредита должна быть от 1 000 до 50 000.")
+            return
+        total = int(amount * 1.15)
+        _conn.execute("INSERT INTO eco_loans(uid,remaining,due_at,last_fee_at,created) VALUES(?,?,?,?,?)",
+                      (uid,total,now+7*86400,now+7*86400,now))
+        _conn.execute("UPDATE eco_users SET cash=cash+? WHERE uid=?", (amount,uid))
+        _conn.commit()
+        await message.reply(f"🏦 Кредит одобрен: {fmt(amount)}.\nК возврату через 7 дней: {fmt(total)} (ставка 15%).\n"
+                            "Погасить можно командой /creditpay сумма.")
+
+    @dp.message(Command("creditpay", "погаситькредит"))
+    async def credit_pay_cmd(message: Message, command: CommandObject):
+        if not message.from_user:
+            return
+        uid, _ = who(message)
+        loan = _conn.execute("SELECT * FROM eco_loans WHERE uid=?", (uid,)).fetchone()
+        if not loan:
+            await message.reply("У тебя нет активного кредита. Открой /credit.")
+            return
+        now = time.time()
+        if now > loan["due_at"]:
+            days_charged = int(max(0, now - loan["last_fee_at"]) // 86400)
+            if days_charged:
+                fee = max(1, int(loan["remaining"] * 0.01 * days_charged))
+                _conn.execute("UPDATE eco_loans SET remaining=remaining+?,last_fee_at=? WHERE uid=?",
+                              (fee,loan["last_fee_at"] + days_charged*86400,uid))
+                _conn.commit()
+                loan = _conn.execute("SELECT * FROM eco_loans WHERE uid=?", (uid,)).fetchone()
+        parts = (command.args or "").split()
+        try:
+            payment = loan["remaining"] if not parts else int(parts[0])
+        except ValueError:
+            payment = 0
+        user = get_user(uid)
+        if payment <= 0 or payment > loan["remaining"] or payment > user["cash"]:
+            await message.reply(f"Укажи сумму от 1 до {fmt(min(loan['remaining'], user['cash']))}.")
+            return
+        _conn.execute("UPDATE eco_users SET cash=cash-? WHERE uid=?", (payment,uid))
+        left = loan["remaining"] - payment
+        if left:
+            _conn.execute("UPDATE eco_loans SET remaining=? WHERE uid=?", (left,uid))
+        else:
+            _conn.execute("DELETE FROM eco_loans WHERE uid=?", (uid,))
+        _conn.commit()
+        await message.reply("✅ Внесено " + fmt(payment) + (". Кредит полностью погашен!" if not left else ". Остаток долга: " + fmt(left)))
 
     invest_pending = {}
 
@@ -1289,7 +1449,15 @@ def setup_economy(dp, db_path, owner_ids=()):
         if not asset or qty <= 0 or qty > 1_000_000_000:
             await message.reply("Неизвестный актив или неверное количество. Попробуй /invest")
             return
-        cost = int(asset["price"] * qty)
+        custom = _conn.execute("SELECT reserve_cash,reserve_tokens FROM eco_custom_coins WHERE symbol=?", (symbol,)).fetchone()
+        if custom:
+            if qty >= custom["reserve_tokens"]:
+                await message.reply("В пуле недостаточно монет для такой покупки. Уменьши количество.")
+                return
+            raw_cost = custom["reserve_cash"] * qty / (custom["reserve_tokens"] - qty)
+            cost = max(1, int(raw_cost * 1.02 + 0.999999))  # 2% торговый сбор
+        else:
+            cost = int(asset["price"] * qty)
         u = get_user(uid)
         if cost <= 0 or u["cash"] < cost:
             await message.reply("Недостаточно наличных. Нужно " + fmt(cost) + ".")
@@ -1302,6 +1470,14 @@ def setup_economy(dp, db_path, owner_ids=()):
         _conn.execute("INSERT INTO eco_market_holdings(uid,symbol,quantity,avg_price) VALUES(?,?,?,?) "
                       "ON CONFLICT(uid,symbol) DO UPDATE SET quantity=excluded.quantity,avg_price=excluded.avg_price",
                       (uid,symbol,new_qty,avg))
+        if custom:
+            reserve_cash = custom["reserve_cash"] + cost
+            reserve_tokens = custom["reserve_tokens"] - qty
+            new_price = reserve_cash / reserve_tokens
+            _conn.execute("UPDATE eco_custom_coins SET reserve_cash=?,reserve_tokens=? WHERE symbol=?",
+                          (reserve_cash,reserve_tokens,symbol))
+            _conn.execute("UPDATE eco_market_assets SET price=?,updated=? WHERE symbol=?",
+                          (new_price,time.time(),symbol))
         _conn.commit()
         await message.reply(f"📊 Куплено {qty:g} {symbol} за {fmt(cost)}. Риск: цена может как вырасти, так и упасть.")
 
@@ -1374,9 +1550,23 @@ def setup_economy(dp, db_path, owner_ids=()):
         if not holding or not asset or qty <= 0 or qty > holding["quantity"]:
             await message.reply("У тебя нет такого количества актива.")
             return
-        proceeds = int(asset["price"] * qty * 0.99)
+        custom = _conn.execute("SELECT reserve_cash,reserve_tokens FROM eco_custom_coins WHERE symbol=?", (symbol,)).fetchone()
+        if custom:
+            raw_proceeds = custom["reserve_cash"] * qty / (custom["reserve_tokens"] + qty)
+            proceeds = max(0, int(raw_proceeds * 0.98))  # 2% торговый сбор
+        else:
+            raw_proceeds = asset["price"] * qty
+            proceeds = int(raw_proceeds * 0.99)
         left = holding["quantity"] - qty
         _conn.execute("UPDATE eco_users SET cash=cash+? WHERE uid=?", (proceeds,uid))
+        if custom:
+            reserve_cash = custom["reserve_cash"] - proceeds
+            reserve_tokens = custom["reserve_tokens"] + qty
+            new_price = max(0.000001, reserve_cash / reserve_tokens)
+            _conn.execute("UPDATE eco_custom_coins SET reserve_cash=?,reserve_tokens=? WHERE symbol=?",
+                          (reserve_cash,reserve_tokens,symbol))
+            _conn.execute("UPDATE eco_market_assets SET price=?,updated=? WHERE symbol=?",
+                          (new_price,time.time(),symbol))
         if left <= 0.000000001:
             _conn.execute("DELETE FROM eco_market_holdings WHERE uid=? AND symbol=?", (uid,symbol))
         else:
@@ -1544,7 +1734,9 @@ def setup_economy(dp, db_path, owner_ids=()):
                         except Exception:
                             log.info("Не удалось отправить уведомление о бизнесе пользователю %s", uid)
                 # Рынок колеблется раз в минуту; амплитуда ограничена.
-                assets = _conn.execute("SELECT symbol,price FROM eco_market_assets").fetchall()
+                assets = _conn.execute(
+                    "SELECT symbol,price FROM eco_market_assets WHERE symbol NOT IN (SELECT symbol FROM eco_custom_coins)"
+                ).fetchall()
                 for asset in assets:
                     drift = random.uniform(-0.0025, 0.0025)
                     new_price = max(0.01, asset["price"] * (1 + drift))
