@@ -1076,7 +1076,7 @@ def setup_economy(dp, db_path, owner_ids=()):
         await message.reply("Бизнес создан: <b>" + esc(title) + "</b>\nТип: " + esc(kind) +
             (" · нелегальный ⚠️" if illegal else " · легальный ✅") + "\nЦена по рынку: " + fmt(price) +
             "\nДоход: " + fmt(income) + "/ч" +
-            ("\nРиск проверок, штрафа, розыска и закрытия повышен." if illegal else "\nЛицензия действует 7 дней."))
+            ("\nНелегальный бизнес: доход +20%, но полиция может оштрафовать или закрыть его. Проверка: /police." if illegal else "\nЛицензия действует 7 дней. Проверка документов: /police."))
 
     @dp.message(Command("bizstatus", "bizdocs", "police", "полиция"))
     async def life_biz_status(message: Message):
