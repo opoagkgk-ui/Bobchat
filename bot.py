@@ -2204,7 +2204,8 @@ async def ttt_callback(callback: CallbackQuery):
         if free:
             # Бот предпочитает выигрыш, затем блокирует немедленную победу игрока.
             move = None
-            for mark in ("⭕", "❌"):                for p in free:
+            for mark in ("⭕", "❌"):
+                for p in free:
                     board[p] = mark
                     if ttt_winner(board) == mark:
                         move = p
