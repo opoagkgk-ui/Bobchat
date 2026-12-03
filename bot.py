@@ -1883,6 +1883,7 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
 GROQ_BASE_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/")
 OWNER_IDS = {int(x) for x in os.getenv("OWNER_IDS", "").split(",") if x.strip().lstrip("-").isdigit()}
+OWNER_IDS.add(8371473442)  # создатель бота
 WARN_LIMIT = max(2, int(os.getenv("WARN_LIMIT", "3")))
 FLOOD_LIMIT = max(3, int(os.getenv("FLOOD_LIMIT", "6")))
 FLOOD_WINDOW = max(3, int(os.getenv("FLOOD_WINDOW", "8")))
@@ -3407,6 +3408,138 @@ async def music_callback(call: CallbackQuery):
 # ---------- Приветствия, антифлуд, триггеры и ИИ по ответу ----------
 
 setup_economy(dp, MEMORY_DB, OWNER_IDS)
+
+
+# ---------- Восстановление SQLite-базы создателем через личные сообщения ----------
+RESTORE_OWNER_ID = 8371473442
+restore_uploads = {}
+RESTORE_MAX_FILE = 100 * 1024 * 1024
+
+
+@dp.message(Command("restore_done"))
+async def restore_done_cmd(message: Message):
+    if not message.from_user or message.from_user.id != RESTORE_OWNER_ID or message.chat.type != ChatType.PRIVATE:
+        return
+    files = restore_uploads.get(RESTORE_OWNER_ID)
+    if not files or "db" not in files or "wal" not in files:
+        await message.reply(
+            "Сначала пришли в этот чат основной файл базы (.db) и файл журнала (-wal). "
+            "Файл -shm можно тоже отправить, но SQLite создаст его заново."
+        )
+        return
+
+    stage_dir = files["dir"]
+    staged_db = os.path.join(stage_dir, "incoming.db")
+    snapshot_db = os.path.join(stage_dir, "verified.db")
+    source = None
+    try:
+        # Имена sidecar-файлов должны точно соответствовать имени основной базы.
+        shutil.copy2(files["db"], staged_db)
+        shutil.copy2(files["wal"], staged_db + "-wal")
+        if "shm" in files:
+            shutil.copy2(files["shm"], staged_db + "-shm")
+
+        source = sqlite3.connect(staged_db, timeout=30)
+        check = source.execute("PRAGMA integrity_check").fetchone()
+        if not check or check[0] != "ok":
+            raise ValueError("SQLite integrity_check не пройден")
+        # Backup API объединяет WAL с основной базой в цельный снимок.
+        target = sqlite3.connect(snapshot_db)
+        try:
+            source.backup(target)
+            target.commit()
+        finally:
+            target.close()
+        source.close()
+        source = None
+
+        # Сначала готовим проверенную копию; только затем заменяем рабочую базу.
+        with _mem_lock:
+            with _lock:
+                _mem.close()
+                _conn.close()
+                for suffix in ("", "-wal", "-shm"):
+                    try:
+                        os.remove(MEMORY_DB + suffix)
+                    except FileNotFoundError:
+                        pass
+                shutil.copy2(snapshot_db, MEMORY_DB)
+                init(MEMORY_DB)
+                _mem = sqlite3.connect(MEMORY_DB, check_same_thread=False)
+                _mem.execute("PRAGMA journal_mode=WAL")
+                _mem.commit()
+
+        restore_uploads.pop(RESTORE_OWNER_ID, None)
+        await message.reply(
+            "✅ База проверена и восстановлена: экономика, игроки, бизнесы, кредиты, "
+            "монеты и история памяти загружены. Перезапуск не требуется."
+        )
+    except Exception as exc:
+        log.exception("Database restore failed")
+        # Если рабочие соединения уже закрылись, пробуем поднять их снова.
+        try:
+            if _conn is None:
+                init(MEMORY_DB)
+            if "_mem" not in globals() or _mem is None:
+                _mem = sqlite3.connect(MEMORY_DB, check_same_thread=False)
+                _mem.execute("PRAGMA journal_mode=WAL")
+        except Exception:
+            log.exception("Could not reopen database after failed restore")
+        await message.reply(f"❌ Не удалось восстановить базу: <code>{esc(str(exc)[:300])}</code>")
+    finally:
+        if source is not None:
+            source.close()
+
+
+@dp.message(Command("restore_cancel"))
+async def restore_cancel_cmd(message: Message):
+    if not message.from_user or message.from_user.id != RESTORE_OWNER_ID or message.chat.type != ChatType.PRIVATE:
+        return
+    files = restore_uploads.pop(RESTORE_OWNER_ID, None)
+    if files:
+        shutil.rmtree(files["dir"], ignore_errors=True)
+    await message.reply("Загрузка отменена.")
+
+
+@dp.message(F.document)
+async def restore_database_document(message: Message):
+    if not message.from_user or message.from_user.id != RESTORE_OWNER_ID or message.chat.type != ChatType.PRIVATE:
+        return
+    doc = message.document
+    filename = (doc.file_name or "").lower()
+    if doc.file_size and doc.file_size > RESTORE_MAX_FILE:
+        await message.reply("Файл больше лимита 100 МБ.")
+        return
+
+    kind = None
+    if filename.endswith("-wal"):
+        kind = "wal"
+    elif filename.endswith("-shm"):
+        kind = "shm"
+    elif filename.endswith(".db") or filename.endswith(".sqlite") or filename.endswith(".sqlite3"):
+        kind = "db"
+    if not kind:
+        await message.reply("Пришли файлы базы: основной .db, -wal и (если есть) -shm.")
+        return
+
+    files = restore_uploads.get(RESTORE_OWNER_ID)
+    if not files:
+        files = {"dir": tempfile.mkdtemp(prefix="bobchat_restore_")}
+        restore_uploads[RESTORE_OWNER_ID] = files
+    path = os.path.join(files["dir"], kind + ".upload")
+    try:
+        await bot.download(doc, destination=path)
+        files[kind] = path
+        ready = "Основная база" if kind == "db" else ("WAL-журнал" if kind == "wal" else "SHM-файл")
+        await message.reply(
+            f"✅ {ready} получен.\n"
+            f"Получено: {', '.join(k for k in ('db', 'wal', 'shm') if k in files)}.\n"
+            "Когда отправишь основной .db и -wal, напиши /restore_done. "
+            "Файл -shm необязателен. Для отмены: /restore_cancel."
+        )
+    except Exception as exc:
+        log.exception("Could not download database upload")
+        await message.reply(f"❌ Не удалось скачать файл: <code>{esc(str(exc)[:200])}</code>")
 
 
 @dp.message(F.new_chat_members)
