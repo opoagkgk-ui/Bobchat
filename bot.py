@@ -166,6 +166,7 @@ def init(path):
             "auto_docs INTEGER NOT NULL DEFAULT 0",
             "next_police REAL NOT NULL DEFAULT 0",
             "last_tax REAL NOT NULL DEFAULT 0",
+            "chat_id INTEGER NOT NULL DEFAULT 0",
         )
         for col in biz_migrations:
             try:
@@ -1165,10 +1166,10 @@ def setup_economy(dp, db_path, owner_ids=()):
         next_check = random_police_time(bool(illegal), now)
         _conn.execute("UPDATE eco_users SET cash=cash-? WHERE uid=?", (price, uid))
         _conn.execute(
-            "INSERT INTO eco_custom_biz(uid,name,kind,price,income,legal,docs_until,created,next_police,last_tax) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO eco_custom_biz(uid,name,kind,price,income,legal,docs_until,created,next_police,last_tax,chat_id) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             (uid, title, kind, price, income, 0 if illegal else 1,
-             now + 7 * 86400 if not illegal else 0, now, next_check, now))
+             now + 7 * 86400 if not illegal else 0, now, next_check, now, message.chat.id))
         _conn.commit()
         biz_creation.pop(uid, None)
         await message.reply(
@@ -1380,7 +1381,7 @@ def setup_economy(dp, db_path, owner_ids=()):
                 notice = "🕵️ Проверка прошла: бизнес пока не закрыли. Но следующая проверка может быть внезапной."
         _conn.commit()
         try:
-            await bot.send_message(uid, "🚔 <b>Результат проверки</b>\n" + notice)
+            await bot.send_message(b["chat_id"] or uid, "🚔 <b>Результат проверки</b>\n" + notice)
         except Exception:
             log.info("Не удалось отправить результат проверки пользователю %s", uid)
 
@@ -1450,7 +1451,7 @@ def setup_economy(dp, db_path, owner_ids=()):
                             ]])
                             try:
                                 await bot.send_message(
-                                    uid,
+                                    b["chat_id"] or uid,
                                     "🚔 <b>Полиция приехала!</b>\nПроверяют бизнес «" + esc(b["name"]) +
                                     "». У тебя 5 минут, чтобы показать документы.",
                                     reply_markup=keyboard
@@ -1460,7 +1461,7 @@ def setup_economy(dp, db_path, owner_ids=()):
                     _conn.commit()
                     if notices:
                         try:
-                            await bot.send_message(uid, "🏢 <b>События бизнеса</b>\n" + "\n".join(notices))
+                            await bot.send_message(b["chat_id"] or uid, "🏢 <b>События бизнеса</b>\n" + "\n".join(notices))
                         except Exception:
                             log.info("Не удалось отправить уведомление о бизнесе пользователю %s", uid)
                 # Рынок колеблется раз в минуту; амплитуда ограничена.
