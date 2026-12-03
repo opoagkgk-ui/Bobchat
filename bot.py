@@ -30,7 +30,8 @@ SELL_RATE = 0.7          # при продаже машины или дома в
 DAILY_BASE = 500
 DAILY_STEP = 100         # за каждый день серии
 DAILY_STREAK_MAX = 10
-WORK_COOLDOWN = 30 * 60
+WORK_COOLDOWN = 5 * 60
+GIG_COOLDOWN = 90
 ROB_COOLDOWN = 60 * 60
 BET_COOLDOWN = 3
 PAY_FEE = 0.05
@@ -363,6 +364,22 @@ def work_answer(uid, idx):
             if ev:
                 text += "\n\n" + ev
         return True, _with_titles(uid, text)
+
+
+def quick_gig(uid, name=""):
+    """Короткая подработка без длинной смены."""
+    with _lock:
+        get_user(uid, name)
+        left = _cooldown(uid, "gig", GIG_COOLDOWN)
+        if left > 0:
+            return False, f"Следующая подработка будет доступна через {fmt_time(left)}."
+        activities = [("📦 Экспресс-доставка",180,420),("🧹 Уборка района",140,340),("🛠️ Мелкий ремонт",220,520),("🎨 Дизайн на заказ",260,620),("🐾 Выгул питомцев",160,380),("📸 Фото для рекламы",240,560),("🧑‍💻 Фриланс-заказ",300,700)]
+        title, low, high = random.choice(activities)
+        reward = int(random.randint(low, high) * (1 + car_bonus(uid) / 100))
+        _cd[(uid, "gig")] = time.time()
+        _conn.execute("UPDATE eco_users SET cash=cash+?,earned=earned+? WHERE uid=?", (reward, reward, uid))
+        _conn.commit()
+        return True, f"{title}\nГотово! Получено <b>{fmt(reward)}</b>. /gig снова доступна через 90 секунд."
 
 
 def random_event(uid, ref=300):
@@ -862,6 +879,13 @@ def setup_economy(dp, db_path, owner_ids=()):
             return
         await message.reply(text, reply_markup=kb([[(o, f"eco:wk:{uid}:{i}") for i, o in enumerate(opts)]]))
 
+    @dp.message(Command("gig", "подработка", "freelance"))
+    async def gig_cmd(message: Message):
+        if not message.from_user:
+            return
+        uid, name = who(message)
+        await message.reply(quick_gig(uid, name)[1])
+
     @dp.message(Command("titles", "title"))
     async def titles_cmd(message: Message):
         if not message.from_user:
@@ -1039,7 +1063,7 @@ def setup_economy(dp, db_path, owner_ids=()):
         market = random.uniform(0.82, 1.22) * CITIES.get(life(uid)["city"], (1.0,0))[0]
         price, income = int(base_price * market), int(base_income * market)
         if illegal:
-            income = int(income * 1.65)
+            income = int(income * 1.20)
         u = get_user(uid)
         if u["cash"] < price:
             await message.reply("Открытие стоит " + fmt(price) + ", у тебя " + fmt(u["cash"]) + ".")
