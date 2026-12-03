@@ -1092,27 +1092,39 @@ def setup_economy(dp, db_path, owner_ids=()):
                              random.randint(11, 19), random.randint(0, 59), tzinfo=moscow)
         return candidate.timestamp()
 
-    def classify_custom_business(title):
-        """Определяет игровой тип и законность по названию бизнеса."""
-        name = title.lower().replace("ё", "е")
-        illegal_words = ("нарко", "наркот", "кокаин", "героин", "контрабанд", "оруж", "проституц", "подполь", "краден", "нелегаль")
-        if any(word in name for word in illegal_words):
-            if any(word in name for word in ("нарко", "наркот", "кокаин", "героин")):
-                return "контрабанда", True
-            if "подполь" in name:
-                return "подпольный клуб", True
-            return "контрабанда", True
-        if any(word in name for word in ("клуб", "ночн")):
-            return "ночной клуб", False
-        if any(word in name for word in ("it", "айти", "программ", "софт", "тех")):
-            return "it", False
-        if any(word in name for word in ("достав", "курьер", "логист")):
-            return "доставка", False
-        if any(word in name for word in ("завод", "фабрик", "производ")):
-            return "производство", False
-        if any(word in name for word in ("кафе", "ресторан", "кофейн", "пицц", "бургер", "пекар")):
-            return "кафе", False
-        return "магазин", False
+    async def ai_business_assessment(business_type, title, city):
+        """ИИ оценивает сферу, законность, цену открытия и доход бизнеса."""
+        if not GROQ_API_KEY:
+            raise RuntimeError("ИИ не настроен: добавь GROQ_API_KEY в переменные окружения.")
+        city_factor = CITIES.get(city, (1.0, 0))[0]
+        prompt = (
+            "Ты эксперт игровой экономической симуляции. Оцени новый вымышленный бизнес. "
+            "Самостоятельно определи точную категорию, законен ли он в рамках обычного законодательства, "
+            "реалистичную цену открытия в игровых монетах и доход за час. Учитывай тип деятельности, "
+            "название, масштаб, спрос и экономику района. Не считай бизнес незаконным только из-за "
+            "провокационного названия, если описание деятельности законно. Если деятельность явно "
+            "связана с торговлей наркотиками, контрабандой, нелегальным оружием или иной явно запрещённой "
+            "деятельностью — legal=false. Верни ТОЛЬКО JSON без markdown: "
+            '{"kind":"короткая категория","legal":true,"price":25000,"income_per_hour":1200,"reason":"краткое объяснение"}. '
+            "price должен быть целым числом от 5000 до 100000000, income_per_hour от 100 до 2000000. "
+            "Оценка должна учитывать коэффициент экономики района " + str(city_factor) + ".\n"
+            "Тип бизнеса: " + business_type[:60] + "\nНазвание: " + title[:40] + "\nРайон: " + city
+        )
+        raw = await _groq([{"role": "user", "content": prompt}], temperature=0.15, max_tokens=300)
+        match = re.search(r'\{.*\}', raw, re.S)
+        if not match:
+            raise ValueError("ИИ вернул ответ не в формате JSON.")
+        data = json.loads(match.group(0))
+        legal = data.get("legal")
+        if not isinstance(legal, bool):
+            raise ValueError("ИИ не указал законность бизнеса.")
+        kind = str(data.get("kind", "другой бизнес")).strip()[:40] or "другой бизнес"
+        price = int(data.get("price", 0))
+        income = int(data.get("income_per_hour", 0))
+        if not 5000 <= price <= 100000000 or not 100 <= income <= 2000000:
+            raise ValueError("ИИ выдал оценку вне допустимого диапазона.")
+        reason = str(data.get("reason", "Оценка по типу, спросу и экономике района."))[:180]
+        return kind, not legal, price, income, reason
 
     biz_creation = {}
 
@@ -1141,20 +1153,24 @@ def setup_economy(dp, db_path, owner_ids=()):
         if answer.startswith("/"):
             return
         if state["step"] == "type":
-            kind, illegal = classify_custom_business(answer)
-            biz_creation[uid] = {"step": "name", "kind": kind, "illegal": illegal}
+            biz_creation[uid] = {"step": "name", "business_type": answer}
             await message.reply(
-                "✍️ <b>Шаг 2 из 2</b>\nТеперь введи название бизнеса."
+                "✍️ <b>Шаг 2 из 2</b>\nТеперь введи название бизнеса. После этого ИИ оценит деятельность, законность, цену и доход."
             )
             return
-        kind, illegal = state["kind"], state["illegal"]
         title = answer[:40]
         if len(title) < 2:
             await message.reply("Название слишком короткое. Введи название ещё раз.")
             return
-        base_price, base_income = CUSTOM_TYPES[kind]
-        market = random.uniform(0.82, 1.22) * CITIES.get(life(uid)["city"], (1.0, 0))[0]
-        price, income = int(base_price * market), int(base_income * market)
+        await message.reply("🤖 ИИ анализирует бизнес, законность, спрос и экономику района...")
+        try:
+            kind, illegal, price, income, assessment_reason = await ai_business_assessment(
+                state["business_type"], title, life(uid)["city"])
+        except Exception as exc:
+            log.exception("AI business assessment failed")
+            await message.reply("Не удалось получить оценку ИИ: " + esc(exc) +
+                                "\nПроверь GROQ_API_KEY и попробуй снова, отправив название ещё раз.")
+            return
         if illegal:
             income = int(income * 1.20)
         u = get_user(uid)
@@ -1175,6 +1191,7 @@ def setup_economy(dp, db_path, owner_ids=()):
         await message.reply(
             "✅ Бизнес создан: <b>" + esc(title) + "</b>\nТип: " + esc(kind) +
             (" · нелегальный ⚠️" if illegal else " · легальный ✅") +
+            "\nОценка ИИ: " + esc(assessment_reason) +
             "\nЦена по рынку: " + fmt(price) + "\nДоход: " + fmt(income) + "/ч" +
             ("\nНелегальный бизнес получает +20% дохода; полиция может приехать даже ночью."
              if illegal else "\nПолиция проверяет легальные бизнесы с 11:00 до 20:00 МСК.") +
