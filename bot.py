@@ -142,12 +142,46 @@ def init(path):
             legal INTEGER NOT NULL DEFAULT 1, docs_until REAL NOT NULL DEFAULT 0,
             active INTEGER NOT NULL DEFAULT 1, tax_due INTEGER NOT NULL DEFAULT 0,
             created REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS eco_market_assets(
+            symbol TEXT PRIMARY KEY, name TEXT NOT NULL, price REAL NOT NULL,
+            updated REAL NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS eco_market_holdings(
+            uid INTEGER NOT NULL, symbol TEXT NOT NULL, quantity REAL NOT NULL DEFAULT 0,
+            avg_price REAL NOT NULL DEFAULT 0, PRIMARY KEY(uid,symbol));
         """)
-        for col in ("title TEXT DEFAULT ''", "titles_seen TEXT DEFAULT ''"):
+        migrations = (
+            "title TEXT DEFAULT ''", "titles_seen TEXT DEFAULT ''",
+            "auto_tax INTEGER NOT NULL DEFAULT 0",
+            "auto_docs INTEGER NOT NULL DEFAULT 0",
+            "next_police REAL NOT NULL DEFAULT 0",
+            "last_tax REAL NOT NULL DEFAULT 0",
+        )
+        for col in migrations:
             try:
                 _conn.execute("ALTER TABLE eco_users ADD COLUMN " + col)
             except sqlite3.OperationalError:
                 pass
+        biz_migrations = (
+            "auto_tax INTEGER NOT NULL DEFAULT 0",
+            "auto_docs INTEGER NOT NULL DEFAULT 0",
+            "next_police REAL NOT NULL DEFAULT 0",
+            "last_tax REAL NOT NULL DEFAULT 0",
+        )
+        for col in biz_migrations:
+            try:
+                _conn.execute("ALTER TABLE eco_custom_biz ADD COLUMN " + col)
+            except sqlite3.OperationalError:
+                pass
+        market_seed = (
+            ("BTC", "Bitcoin", 2500000), ("ETH", "Ethereum", 180000),
+            ("SOL", "Solana", 9500), ("BOB", "BobCoin", 120),
+            ("SBER", "Сбербанк", 320), ("GAZP", "Газпром", 165),
+            ("YNDX", "Яндекс", 4200), ("TCS", "Т-Банк", 3100),
+        )
+        for symbol, market_name, price in market_seed:
+            _conn.execute(
+                "INSERT OR IGNORE INTO eco_market_assets(symbol,name,price,updated) VALUES(?,?,?,?)",
+                (symbol, market_name, price, time.time()))
         _conn.commit()
 
 
@@ -1044,6 +1078,19 @@ def setup_economy(dp, db_path, owner_ids=()):
             "\n".join(k + ": доход ×" + str(v[0]) + ", переезд " + fmt(v[1]) for k,v in CITIES.items()) +
             "\nПереезд: /city Центр")
 
+    def random_police_time(illegal, now=None):
+        now = now or time.time()
+        moscow = timezone(timedelta(hours=3))
+        candidate = datetime.fromtimestamp(now + random.randint(30, 180) * 60, moscow)
+        if illegal or 11 <= candidate.hour < 20:
+            return candidate.timestamp()
+        day = candidate.date()
+        if candidate.hour >= 20:
+            day += timedelta(days=1)
+        candidate = datetime(day.year, day.month, day.day,
+                             random.randint(11, 19), random.randint(0, 59), tzinfo=moscow)
+        return candidate.timestamp()
+
     def classify_custom_business(title):
         """Определяет игровой тип и законность по названию бизнеса."""
         name = title.lower().replace("ё", "е")
@@ -1066,35 +1113,72 @@ def setup_economy(dp, db_path, owner_ids=()):
             return "кафе", False
         return "магазин", False
 
+    biz_creation = {}
+
     @dp.message(Command("bizcreate"))
     async def life_biz_create(message: Message, command: CommandObject):
         if not message.from_user:
             return
         uid, name = who(message)
         get_user(uid, name)
-        title = (command.args or "").strip()[:40]
-        if not title:
-            await message.reply("Напиши только название бизнеса. Например: /bizcreate Кафе у дома или /bizcreate Нарко-шоп")
+        biz_creation[uid] = {"step": "type"}
+        await message.reply(
+            "🏢 <b>Создание бизнеса — шаг 1 из 2</b>\n"
+            "Введи тип бизнеса: кафе, магазин, IT, доставка, производство, ночной клуб "
+            "или нелегальный бизнес (например, нарко-шоп)."
+        )
+
+    @dp.message(F.text)
+    async def life_biz_creation_dialog(message: Message):
+        if not message.from_user or not message.text:
             return
-        kind, illegal = classify_custom_business(title)
+        uid = message.from_user.id
+        state = biz_creation.get(uid)
+        if not state:
+            return
+        answer = message.text.strip()[:60]
+        if answer.startswith("/"):
+            return
+        if state["step"] == "type":
+            kind, illegal = classify_custom_business(answer)
+            biz_creation[uid] = {"step": "name", "kind": kind, "illegal": illegal}
+            await message.reply(
+                "✍️ <b>Шаг 2 из 2</b>\nТеперь введи название бизнеса."
+            )
+            return
+        kind, illegal = state["kind"], state["illegal"]
+        title = answer[:40]
+        if len(title) < 2:
+            await message.reply("Название слишком короткое. Введи название ещё раз.")
+            return
         base_price, base_income = CUSTOM_TYPES[kind]
-        market = random.uniform(0.82, 1.22) * CITIES.get(life(uid)["city"], (1.0,0))[0]
+        market = random.uniform(0.82, 1.22) * CITIES.get(life(uid)["city"], (1.0, 0))[0]
         price, income = int(base_price * market), int(base_income * market)
         if illegal:
             income = int(income * 1.20)
         u = get_user(uid)
         if u["cash"] < price:
-            await message.reply("Открытие стоит " + fmt(price) + ", у тебя " + fmt(u["cash"]) + ".")
+            biz_creation.pop(uid, None)
+            await message.reply("Открытие стоит " + fmt(price) + ", у тебя " + fmt(u["cash"]) + ". Диалог создания отменён.")
             return
         now = time.time()
+        next_check = random_police_time(bool(illegal), now)
         _conn.execute("UPDATE eco_users SET cash=cash-? WHERE uid=?", (price, uid))
-        _conn.execute("INSERT INTO eco_custom_biz(uid,name,kind,price,income,legal,docs_until,created) VALUES(?,?,?,?,?,?,?,?)",
-                      (uid,title,kind,price,income,0 if illegal else 1,now+7*86400 if not illegal else 0,now))
+        _conn.execute(
+            "INSERT INTO eco_custom_biz(uid,name,kind,price,income,legal,docs_until,created,next_police,last_tax) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (uid, title, kind, price, income, 0 if illegal else 1,
+             now + 7 * 86400 if not illegal else 0, now, next_check, now))
         _conn.commit()
-        await message.reply("Бизнес создан: <b>" + esc(title) + "</b>\nТип: " + esc(kind) +
-            (" · нелегальный ⚠️" if illegal else " · легальный ✅") + "\nЦена по рынку: " + fmt(price) +
-            "\nОценка рынка учла тип бизнеса, спрос и район города." + "\nДоход: " + fmt(income) + "/ч" +
-            ("\nНелегальный бизнес: доход +20%, но полиция может оштрафовать или закрыть его. Проверка: /police." if illegal else "\nЛицензия действует 7 дней. Проверка документов: /police."))
+        biz_creation.pop(uid, None)
+        await message.reply(
+            "✅ Бизнес создан: <b>" + esc(title) + "</b>\nТип: " + esc(kind) +
+            (" · нелегальный ⚠️" if illegal else " · легальный ✅") +
+            "\nЦена по рынку: " + fmt(price) + "\nДоход: " + fmt(income) + "/ч" +
+            ("\nНелегальный бизнес получает +20% дохода; полиция может приехать даже ночью."
+             if illegal else "\nПолиция проверяет легальные бизнесы с 11:00 до 20:00 МСК.") +
+            "\nНалоги начисляются автоматически раз в сутки. Настройки: /bizauto."
+        )
 
     @dp.message(Command("bizstatus", "bizdocs", "police", "полиция"))
     async def life_biz_status(message: Message):
@@ -1105,7 +1189,7 @@ def setup_economy(dp, db_path, owner_ids=()):
         now = time.time()
         rows = _conn.execute("SELECT * FROM eco_custom_biz WHERE uid=? ORDER BY id", (uid,)).fetchall()
         if not rows:
-            await message.reply("Своего бизнеса пока нет. Создать: /bizcreate Название | тип | легальный")
+            await message.reply("Своего бизнеса пока нет. Создать: /bizcreate")
             return
         output = []
         for b in rows:
@@ -1131,6 +1215,114 @@ def setup_economy(dp, db_path, owner_ids=()):
         _conn.commit()
         await message.reply("\n".join(output))
 
+    @dp.message(Command("bizauto"))
+    async def life_biz_auto(message: Message, command: CommandObject):
+        if not message.from_user:
+            return
+        uid, _ = who(message)
+        args = (command.args or "").strip().lower()
+        if args not in ("налоги", "документы", "всё", "выкл"):
+            await message.reply(
+                "⚙️ Настройки автоматизации:\n"
+                "/bizauto налоги — купить автооплату налогов (100 000)\n"
+                "/bizauto документы — купить автопоказ документов (75 000)\n"
+                "/bizauto всё — включить обе функции (175 000)\n"
+                "/bizauto выкл — отключить обе функции."
+            )
+            return
+        rows = _conn.execute("SELECT id,auto_tax,auto_docs FROM eco_custom_biz WHERE uid=? AND active=1", (uid,)).fetchall()
+        if not rows:
+            await message.reply("Сначала открой бизнес через /bizcreate.")
+            return
+        if args == "выкл":
+            _conn.execute("UPDATE eco_custom_biz SET auto_tax=0,auto_docs=0 WHERE uid=? AND active=1", (uid,))
+            _conn.commit()
+            await message.reply("Автоматизация отключена.")
+            return
+        cost = 175000 if args == "всё" else (100000 if args == "налоги" else 75000)
+        u = get_user(uid)
+        if u["cash"] < cost:
+            await message.reply("Покупка стоит " + fmt(cost) + ". У тебя " + fmt(u["cash"]) + ".")
+            return
+        _conn.execute("UPDATE eco_users SET cash=cash-? WHERE uid=?", (cost, uid))
+        if args in ("налоги", "всё"):
+            _conn.execute("UPDATE eco_custom_biz SET auto_tax=1 WHERE uid=? AND active=1", (uid,))
+        if args in ("документы", "всё"):
+            _conn.execute("UPDATE eco_custom_biz SET auto_docs=1 WHERE uid=? AND active=1", (uid,))
+        _conn.commit()
+        await message.reply("✅ Автоматизация куплена и включена для всех действующих бизнесов.")
+
+    @dp.message(Command("market", "рынок"))
+    async def life_market(message: Message):
+        rows = _conn.execute("SELECT symbol,name,price FROM eco_market_assets ORDER BY symbol").fetchall()
+        await message.reply("📈 <b>Биржа BobChat</b>\n" + "\n".join(
+            f"<b>{r['symbol']}</b> — {esc(r['name'])}: {fmt(round(r['price']))}"
+            for r in rows) +
+            "\nПокупка: /invest BTC 0.01\nПродажа: /investsell BTC 0.01")
+
+    @dp.message(Command("invest", "buyasset"))
+    async def life_invest(message: Message, command: CommandObject):
+        if not message.from_user:
+            return
+        uid, _ = who(message)
+        parts = (command.args or "").split()
+        if len(parts) != 2:
+            await message.reply("Формат: /invest BTC 0.01")
+            return
+        symbol = parts[0].upper()
+        try:
+            qty = float(parts[1].replace(",", "."))
+        except ValueError:
+            qty = 0
+        asset = _conn.execute("SELECT price FROM eco_market_assets WHERE symbol=?", (symbol,)).fetchone()
+        if not asset or qty <= 0 or qty > 1_000_000_000:
+            await message.reply("Неизвестный актив или неверное количество. Список: /market")
+            return
+        cost = int(asset["price"] * qty)
+        u = get_user(uid)
+        if cost <= 0 or u["cash"] < cost:
+            await message.reply("Недостаточно наличных. Нужно " + fmt(cost) + ".")
+            return
+        old = _conn.execute("SELECT quantity,avg_price FROM eco_market_holdings WHERE uid=? AND symbol=?", (uid,symbol)).fetchone()
+        old_qty = old["quantity"] if old else 0
+        new_qty = old_qty + qty
+        avg = ((old_qty * old["avg_price"]) + (qty * asset["price"])) / new_qty
+        _conn.execute("UPDATE eco_users SET cash=cash-? WHERE uid=?", (cost,uid))
+        _conn.execute("INSERT INTO eco_market_holdings(uid,symbol,quantity,avg_price) VALUES(?,?,?,?) "
+                      "ON CONFLICT(uid,symbol) DO UPDATE SET quantity=excluded.quantity,avg_price=excluded.avg_price",
+                      (uid,symbol,new_qty,avg))
+        _conn.commit()
+        await message.reply(f"📊 Куплено {qty:g} {symbol} за {fmt(cost)}. Риск: цена может как вырасти, так и упасть.")
+
+    @dp.message(Command("investsell", "sellasset"))
+    async def life_invest_sell(message: Message, command: CommandObject):
+        if not message.from_user:
+            return
+        uid, _ = who(message)
+        parts = (command.args or "").split()
+        if len(parts) != 2:
+            await message.reply("Формат: /investsell BTC 0.01")
+            return
+        symbol = parts[0].upper()
+        try:
+            qty = float(parts[1].replace(",", "."))
+        except ValueError:
+            qty = 0
+        holding = _conn.execute("SELECT quantity FROM eco_market_holdings WHERE uid=? AND symbol=?", (uid,symbol)).fetchone()
+        asset = _conn.execute("SELECT price FROM eco_market_assets WHERE symbol=?", (symbol,)).fetchone()
+        if not holding or not asset or qty <= 0 or qty > holding["quantity"]:
+            await message.reply("У тебя нет такого количества актива.")
+            return
+        proceeds = int(asset["price"] * qty * 0.99)
+        left = holding["quantity"] - qty
+        _conn.execute("UPDATE eco_users SET cash=cash+? WHERE uid=?", (proceeds,uid))
+        if left <= 0.000000001:
+            _conn.execute("DELETE FROM eco_market_holdings WHERE uid=? AND symbol=?", (uid,symbol))
+        else:
+            _conn.execute("UPDATE eco_market_holdings SET quantity=? WHERE uid=? AND symbol=?", (left,uid,symbol))
+        _conn.commit()
+        await message.reply(f"💸 Продано {qty:g} {symbol}. Получено {fmt(proceeds)} (комиссия 1%).")
+
     @dp.message(Command("biztax", "paytax"))
     async def life_pay_tax(message: Message):
         if not message.from_user:
@@ -1149,6 +1341,91 @@ def setup_economy(dp, db_path, owner_ids=()):
         _conn.execute("UPDATE eco_custom_biz SET tax_due=0 WHERE uid=?", (uid,))
         _conn.commit()
         await message.reply("🧾 Налоги оплачены: " + fmt(total))
+
+    async def economy_background(bot):
+        while True:
+            try:
+                now = time.time()
+                moscow = datetime.fromtimestamp(now, timezone(timedelta(hours=3)))
+                # Ежедневные налоги и автоматические проверки документов.
+                due = _conn.execute(
+                    "SELECT * FROM eco_custom_biz WHERE active=1 AND (next_police<=? OR last_tax<=?)",
+                    (now, now - 86400)).fetchall()
+                for b in due:
+                    uid = b["uid"]
+                    notices = []
+                    if b["last_tax"] <= now - 86400:
+                        tax = max(1, int(b["income"] * 24 * 0.05))
+                        if b["auto_tax"]:
+                            user = get_user(uid)
+                            paid = min(user["cash"], tax)
+                            _conn.execute("UPDATE eco_users SET cash=cash-? WHERE uid=?", (paid, uid))
+                            if paid < tax:
+                                _conn.execute("UPDATE eco_custom_biz SET tax_due=tax_due+? WHERE id=?", (tax-paid,b["id"]))
+                                notices.append("Не хватило средств для полной автооплаты налога; остаток добавлен в долг.")
+                            else:
+                                notices.append("Автоналог оплачен: " + fmt(tax))
+                        else:
+                            _conn.execute("UPDATE eco_custom_biz SET tax_due=tax_due+? WHERE id=?", (tax,b["id"]))
+                            notices.append("Начислен налог: " + fmt(tax) + ". Оплатить: /biztax.")
+                        _conn.execute("UPDATE eco_custom_biz SET last_tax=? WHERE id=?", (now,b["id"]))
+                    if b["next_police"] <= now:
+                        # Легальные проверки только в дневное окно по Москве; нелегальные — круглосуточно.
+                        if b["legal"] and not (11 <= moscow.hour < 20):
+                            next_check = random_police_time(False, now)
+                            _conn.execute("UPDATE eco_custom_biz SET next_police=? WHERE id=?", (next_check,b["id"]))
+                        else:
+                            if b["auto_docs"]:
+                                if b["legal"]:
+                                    _conn.execute("UPDATE eco_custom_biz SET docs_until=?,next_police=? WHERE id=?",
+                                                  (now+7*86400,random_police_time(False,now),b["id"]))
+                                    notices.append("Автопоказ документов сработал: лицензия продлена.")
+                                else:
+                                    _conn.execute("UPDATE eco_custom_biz SET next_police=? WHERE id=?",
+                                                  (random_police_time(True,now),b["id"]))
+                                    notices.append("Автопоказ документов не помог: бизнес нелегальный, проверка продолжится.")
+                            elif b["legal"]:
+                                fee = max(500, int(b["price"] * 0.025))
+                                _conn.execute("UPDATE eco_custom_biz SET docs_until=?,tax_due=tax_due+?,next_police=? WHERE id=?",
+                                              (now+7*86400,fee,random_police_time(False,now),b["id"]))
+                                notices.append("Полиция проверила документы; лицензия продлена, сбор " + fmt(fee) + ".")
+                            else:
+                                if random.random() < 0.25:
+                                    fine = max(1000, int(b["price"] * random.uniform(0.08,0.22)))
+                                    user = get_user(uid)
+                                    paid = min(user["cash"],fine)
+                                    _conn.execute("UPDATE eco_users SET cash=cash-? WHERE uid=?", (paid,uid))
+                                    _conn.execute("UPDATE eco_custom_biz SET active=0,tax_due=tax_due+?,next_police=0 WHERE id=?",
+                                                  (fine-paid,b["id"]))
+                                    notices.append("🚔 Полиция закрыла нелегальный бизнес «" + esc(b["name"]) +
+                                                   "». Штраф " + fmt(fine) + ".")
+                                else:
+                                    _conn.execute("UPDATE eco_custom_biz SET next_police=? WHERE id=?",
+                                                  (random_police_time(True,now),b["id"]))
+                                    notices.append("🚔 Полиция проверила «" + esc(b["name"]) +
+                                                   "», но пока не нашла оснований для закрытия.")
+                    _conn.commit()
+                    if notices:
+                        try:
+                            await bot.send_message(uid, "🏢 <b>События бизнеса</b>\n" + "\n".join(notices))
+                        except Exception:
+                            log.info("Не удалось отправить уведомление о бизнесе пользователю %s", uid)
+                # Рынок колеблется раз в минуту; амплитуда ограничена.
+                assets = _conn.execute("SELECT symbol,price FROM eco_market_assets").fetchall()
+                for asset in assets:
+                    drift = random.uniform(-0.025, 0.025)
+                    new_price = max(0.01, asset["price"] * (1 + drift))
+                    _conn.execute("UPDATE eco_market_assets SET price=?,updated=? WHERE symbol=?",
+                                  (new_price,now,asset["symbol"]))
+                _conn.commit()
+            except Exception:
+                log.exception("Ошибка фоновой экономики BobChat")
+            await asyncio.sleep(60)
+
+    async def start_economy_background(bot):
+        asyncio.create_task(economy_background(bot))
+
+    dp.startup.register(start_economy_background)
 
     @dp.message(Command("rebirth", "reincarnate"))
     async def life_rebirth(message: Message):
