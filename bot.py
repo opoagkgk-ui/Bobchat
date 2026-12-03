@@ -808,7 +808,8 @@ def setup_economy(dp, db_path, owner_ids=()):
             cur = title_of(uid)
             lines, rows = [], []
             for k, (n, desc, _) in TITLES.items():
-                if k in got:                    lines.append(f"{'⭐' if n == cur else '✅'} <b>{n}</b>: {desc}")
+                if k in got:
+                    lines.append(f"{'⭐' if n == cur else '✅'} <b>{n}</b>: {desc}")
                     rows.append([(("⭐ " if n == cur else "") + n, f"eco:title:{uid}:{k}")])
                 else:
                     lines.append(f"🔒 {n}: {desc}")
