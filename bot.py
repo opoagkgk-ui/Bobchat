@@ -16,7 +16,10 @@ import httpx
 # Экономика встроена в bot.py; отдельный модуль не требуется.
 """Экономика BobChat: работа, машины, дома, бизнесы, банк, казино.
 
-Подключается из bot.py одной строкой: setup_economy(dp, MEMORY_DB, OWNER_IDS)
+Подключается из bot.py одной строкой: INVEST_PENDING = {}
+
+
+setup_economy(dp, MEMORY_DB, OWNER_IDS)
 Кошелёк общий для всех чатов (по id пользователя), хранится в SQLite.
 """
 import html
@@ -1442,7 +1445,7 @@ def setup_economy(dp, db_path, owner_ids=()):
         _conn.commit()
         await message.reply("✅ Внесено " + fmt(payment) + (". Кредит полностью погашен!" if not left else ". Остаток долга: " + fmt(left)))
 
-    invest_pending = {}
+    invest_pending = INVEST_PENDING
 
     async def buy_market_asset(message: Message, uid: int, symbol: str, raw_qty: str):
         try:
@@ -1518,32 +1521,10 @@ def setup_economy(dp, db_path, owner_ids=()):
         if not asset:
             await call.answer("Актив не найден.", show_alert=True)
             return
-        invest_pending[uid] = symbol
+        invest_pending[uid] = (symbol, buy_market_asset)
         await call.answer()
         await call.message.answer(f"Выбрано: {esc(asset['name'])} ({symbol}). Введи, на сколько монет хочешь купить (количество актива, например 0.01):")
 
-    from aiogram.dispatcher.event.bases import SkipHandler
-
-    # Перехватываем текст на этом этапе и явно пропускаем дальше,
-    # если у пользователя нет незавершённой покупки.
-    @dp.message(F.text)
-    async def invest_amount_dialog(message: Message):
-        if not message.from_user:
-            raise SkipHandler
-        uid = message.from_user.id
-        symbol = invest_pending.get(uid)
-        if not symbol:
-            raise SkipHandler
-        raw = (message.text or "").strip()
-        if raw.startswith("/"):
-            if raw.lower().split("@", 1)[0] in ("/cancel",):
-                invest_pending.pop(uid, None)
-                await message.reply("Покупка отменена. Открой /invest, чтобы выбрать актив заново.")
-            else:
-                await message.reply("Сначала введи количество актива числом, например 0.01. Для отмены отправь /cancel.")
-            return
-        invest_pending.pop(uid, None)
-        await buy_market_asset(message, uid, symbol, raw)
 
     @dp.message(Command("investsell", "sellasset"))
     async def life_invest_sell(message: Message, command: CommandObject):
@@ -3580,6 +3561,24 @@ async def text_router(message: Message):
     if not text or text.startswith("/"):
         return
     uid, chat_id = message.from_user.id, message.chat.id
+
+    # Шаг ввода количества покупки обрабатываем прямо в основном текстовом роутере,
+    # до ИИ, игр и прочих текстовых реакций.
+    pending = INVEST_PENDING.get(uid)
+    if pending:
+        symbol, purchase_handler = pending
+        try:
+            qty = float(text.replace(",", "."))
+        except ValueError:
+            await message.reply("Введи количество числом, например 10 или 0.01. Для отмены — /cancel.")
+            return
+        if qty <= 0 or qty > 1_000_000_000:
+            await message.reply("Количество должно быть больше нуля. Попробуй ещё раз.")
+            return
+        INVEST_PENDING.pop(uid, None)
+        await purchase_handler(message, uid, symbol, text)
+        return
+
     add_xp(uid, 1)
     remember(chat_id, uid, display_name(message.from_user), text)
 
