@@ -1684,7 +1684,8 @@ async def rank_remove_cmd(message: Message, command: CommandObject):
     if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
         await message.reply("Ранги можно снимать только внутри группы.")
         return
-    if not message.from_user or await get_rank(message.chat.id, message.from_user.id) != 5:        await message.reply("⛔ Снимать ранги может только создатель этой группы.")
+    if not message.from_user or await get_rank(message.chat.id, message.from_user.id) != 5:
+        await message.reply("⛔ Снимать ранги может только создатель этой группы.")
         return
     raw = (command.args or "").strip()
     if message.reply_to_message and message.reply_to_message.from_user:
@@ -1943,7 +1944,8 @@ async def welcome_reset_cmd(message: Message):
     await message.reply("✅ Возвращено стандартное приветствие.")
 
 
-def render_welcome(template, member, chat_title):    values = {
+def render_welcome(template, member, chat_title):
+    values = {
         "#имя": esc(member.first_name or "Участник"),
         "#фамилия": esc(member.last_name or ""),
         "#юзер": esc("@" + member.username if member.username else ""),
