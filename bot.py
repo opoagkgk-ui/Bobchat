@@ -1368,21 +1368,40 @@ def setup_economy(dp, db_path, owner_ids=()):
             return
         now = time.time()
         notice = ""
-        if b["legal"]:
-            if documents_shown:
-                fee = 0 if b["auto_docs"] else max(500, int(b["price"] * 0.025))
+        if b["legal"] and documents_shown:
+            fee = 0 if b["auto_docs"] else max(500, int(b["price"] * 0.025))
+            _conn.execute(
+                "UPDATE eco_custom_biz SET docs_until=?,tax_due=tax_due+?,next_police=? WHERE id=?",
+                (now+7*86400, fee, random_police_time(False,now), biz_id))
+            notice = "✅ Документы приняты. Лицензия действует ещё 7 дней." + (
+                " Сбор: " + fmt(fee) if fee else " Автопоказ сработал без сбора.")
+        elif not documents_shown:
+            user = get_user(uid)
+            if user["cash"] >= 15000:
+                fine = max(1, int(user["cash"] * 0.15))
+                paid_from = "баланса"
+                _conn.execute("UPDATE eco_users SET cash=cash-? WHERE uid=?", (fine,uid))
                 _conn.execute(
-                    "UPDATE eco_custom_biz SET docs_until=?,tax_due=tax_due+?,next_police=? WHERE id=?",
-                    (now+7*86400, fee, random_police_time(False,now), biz_id))
-                notice = "✅ Документы приняты. Лицензия действует ещё 7 дней." + (
-                    " Сбор: " + fmt(fee) if fee else " Автопоказ сработал без сбора.")
+                    "UPDATE eco_custom_biz SET docs_until=?,next_police=? WHERE id=?",
+                    (now+7*86400, random_police_time(not bool(b["legal"]),now), biz_id))
             else:
-                fee = max(1000, int(b["price"] * 0.05))
+                moscow_tz = timezone(timedelta(hours=3))
+                moscow_now = datetime.fromtimestamp(now, moscow_tz)
+                midnight = datetime(moscow_now.year, moscow_now.month, moscow_now.day, tzinfo=moscow_tz)
+                hours_today = max(0.0, min(24.0, (now-midnight.timestamp())/3600.0))
+                earnings_today = int(b["income"] * hours_today)
+                fine = int(earnings_today * 0.15)
+                paid_from = "сегодняшнего дохода бизнеса"
                 _conn.execute(
                     "UPDATE eco_custom_biz SET tax_due=tax_due+?,docs_until=?,next_police=? WHERE id=?",
-                    (fee, now+7*86400, random_police_time(False,now), biz_id))
-                notice = "⚠️ Документы вовремя не показаны. Начислен штраф " + fmt(fee) + "."
+                    (fine, now+7*86400, random_police_time(not bool(b["legal"]),now), biz_id))
+            notice = ("⚠️ Документы не показаны за 5 минут. Штраф 15%: " + fmt(fine) +
+                      " — списан с " + paid_from + "." )
+            if not b["legal"] and random.random() < 0.25:
+                _conn.execute("UPDATE eco_custom_biz SET active=0,next_police=0 WHERE id=?", (biz_id,))
+                notice += " 🚔 Полиция также закрыла нелегальный бизнес."
         else:
+            # Для нелегального бизнеса показ документов не отменяет риск закрытия полицией.
             if random.random() < 0.25:
                 fine = max(1000, int(b["price"] * random.uniform(0.08,0.22)))
                 user = get_user(uid)
