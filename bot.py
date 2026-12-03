@@ -8,6 +8,7 @@ import re
 import shutil
 import tempfile
 import time
+import traceback
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 
@@ -1495,8 +1496,12 @@ def setup_economy(dp, db_path, owner_ids=()):
             try:
                 await buy_market_asset(message, uid, parts[0].upper(), parts[1])
             except Exception:
-                log.exception("Direct market purchase failed")
-                await message.reply("❌ Ошибка при покупке актива. Попробуй ещё раз; подробности записаны в лог.")
+                error_log = traceback.format_exc()
+                log.error("Direct market purchase failed:\n%s", error_log)
+                await message.reply(
+                    "❌ <b>Ошибка покупки актива</b>\n"
+                    f"<pre>{html.escape(error_log[-3000:])}</pre>"
+                )
             return
         rows = _conn.execute("SELECT symbol,name,price FROM eco_market_assets ORDER BY symbol").fetchall()
         buttons = [[InlineKeyboardButton(text=f"{r['symbol']} — {esc(r['name'])}", callback_data=f"invest_select:{uid}:{r['symbol']}")]
@@ -3583,8 +3588,12 @@ async def text_router(message: Message):
         try:
             await purchase_handler(message, uid, symbol, text)
         except Exception:
-            log.exception("Interactive market purchase failed")
-            await message.reply("❌ Ошибка при покупке актива. Попробуй /invest ещё раз; подробности записаны в лог.")
+            error_log = traceback.format_exc()
+            log.error("Interactive market purchase failed:\n%s", error_log)
+            await message.reply(
+                "❌ <b>Ошибка покупки актива</b>\n"
+                f"<pre>{html.escape(error_log[-3000:])}</pre>"
+            )
         return
 
     add_xp(uid, 1)
