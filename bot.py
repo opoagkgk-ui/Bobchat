@@ -8,7 +8,6 @@ import re
 import shutil
 import tempfile
 import time
-import traceback
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 
@@ -1468,9 +1467,10 @@ def setup_economy(dp, db_path, owner_ids=()):
             await message.reply("Недостаточно наличных. Нужно " + fmt(cost) + ".")
             return
         old = _conn.execute("SELECT quantity,avg_price FROM eco_market_holdings WHERE uid=? AND symbol=?", (uid,symbol)).fetchone()
-        old_qty = old["quantity"] if old else 0
+        old_qty = old["quantity"] if old else 0.0
+        old_avg = old["avg_price"] if old else 0.0
         new_qty = old_qty + qty
-        avg = ((old_qty * old["avg_price"]) + (qty * asset["price"])) / new_qty
+        avg = ((old_qty * old_avg) + (qty * asset["price"])) / new_qty
         _conn.execute("UPDATE eco_users SET cash=cash-? WHERE uid=?", (cost,uid))
         _conn.execute("INSERT INTO eco_market_holdings(uid,symbol,quantity,avg_price) VALUES(?,?,?,?) "
                       "ON CONFLICT(uid,symbol) DO UPDATE SET quantity=excluded.quantity,avg_price=excluded.avg_price",
@@ -1496,12 +1496,8 @@ def setup_economy(dp, db_path, owner_ids=()):
             try:
                 await buy_market_asset(message, uid, parts[0].upper(), parts[1])
             except Exception:
-                error_log = traceback.format_exc()
-                log.error("Direct market purchase failed:\n%s", error_log)
-                await message.reply(
-                    "❌ <b>Ошибка покупки актива</b>\n"
-                    f"<pre>{html.escape(error_log[-3000:])}</pre>"
-                )
+                log.exception("Direct market purchase failed")
+                await message.reply("❌ Не удалось купить актив. Попробуй ещё раз позже.")
             return
         rows = _conn.execute("SELECT symbol,name,price FROM eco_market_assets ORDER BY symbol").fetchall()
         buttons = [[InlineKeyboardButton(text=f"{r['symbol']} — {esc(r['name'])}", callback_data=f"invest_select:{uid}:{r['symbol']}")]
@@ -3588,12 +3584,8 @@ async def text_router(message: Message):
         try:
             await purchase_handler(message, uid, symbol, text)
         except Exception:
-            error_log = traceback.format_exc()
-            log.error("Interactive market purchase failed:\n%s", error_log)
-            await message.reply(
-                "❌ <b>Ошибка покупки актива</b>\n"
-                f"<pre>{html.escape(error_log[-3000:])}</pre>"
-            )
+            log.exception("Interactive market purchase failed")
+            await message.reply("❌ Не удалось купить актив. Попробуй ещё раз позже.")
         return
 
     add_xp(uid, 1)
