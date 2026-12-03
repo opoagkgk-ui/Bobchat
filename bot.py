@@ -1252,7 +1252,7 @@ def setup_economy(dp, db_path, owner_ids=()):
         _conn.commit()
         await message.reply("✅ Автоматизация куплена и включена для всех действующих бизнесов.")
 
-    @dp.message(Command("market", "рынок"))
+    @dp.message(Command("рынок", "stocks", "биржа"))
     async def life_market(message: Message):
         rows = _conn.execute("SELECT symbol,name,price FROM eco_market_assets ORDER BY symbol").fetchall()
         await message.reply("📈 <b>Биржа BobChat</b>\n" + "\n".join(
@@ -1276,7 +1276,7 @@ def setup_economy(dp, db_path, owner_ids=()):
             qty = 0
         asset = _conn.execute("SELECT price FROM eco_market_assets WHERE symbol=?", (symbol,)).fetchone()
         if not asset or qty <= 0 or qty > 1_000_000_000:
-            await message.reply("Неизвестный актив или неверное количество. Список: /market")
+            await message.reply("Неизвестный актив или неверное количество. Список: /рынок")
             return
         cost = int(asset["price"] * qty)
         u = get_user(uid)
