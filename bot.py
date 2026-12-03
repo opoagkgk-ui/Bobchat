@@ -1094,7 +1094,7 @@ def setup_economy(dp, db_path, owner_ids=()):
     def classify_custom_business(title):
         """Определяет игровой тип и законность по названию бизнеса."""
         name = title.lower().replace("ё", "е")
-        illegal_words = ("нарко", "наркот", "кокаин", "героин", "контрабанд", "оруж", "проституц", "подполь", "краден")
+        illegal_words = ("нарко", "наркот", "кокаин", "героин", "контрабанд", "оруж", "проституц", "подполь", "краден", "нелегаль")
         if any(word in name for word in illegal_words):
             if any(word in name for word in ("нарко", "наркот", "кокаин", "героин")):
                 return "контрабанда", True
@@ -1128,7 +1128,7 @@ def setup_economy(dp, db_path, owner_ids=()):
             "или нелегальный бизнес (например, нарко-шоп)."
         )
 
-    @dp.message(F.text)
+    @dp.message(F.text, lambda message: bool(message.from_user and message.from_user.id in biz_creation))
     async def life_biz_creation_dialog(message: Message):
         if not message.from_user or not message.text:
             return
@@ -1375,15 +1375,10 @@ def setup_economy(dp, db_path, owner_ids=()):
                             next_check = random_police_time(False, now)
                             _conn.execute("UPDATE eco_custom_biz SET next_police=? WHERE id=?", (next_check,b["id"]))
                         else:
-                            if b["auto_docs"]:
-                                if b["legal"]:
-                                    _conn.execute("UPDATE eco_custom_biz SET docs_until=?,next_police=? WHERE id=?",
-                                                  (now+7*86400,random_police_time(False,now),b["id"]))
-                                    notices.append("Автопоказ документов сработал: лицензия продлена.")
-                                else:
-                                    _conn.execute("UPDATE eco_custom_biz SET next_police=? WHERE id=?",
-                                                  (random_police_time(True,now),b["id"]))
-                                    notices.append("Автопоказ документов не помог: бизнес нелегальный, проверка продолжится.")
+                            if b["legal"] and b["auto_docs"]:
+                                _conn.execute("UPDATE eco_custom_biz SET docs_until=?,next_police=? WHERE id=?",
+                                              (now+7*86400,random_police_time(False,now),b["id"]))
+                                notices.append("Автопоказ документов сработал: лицензия продлена.")
                             elif b["legal"]:
                                 fee = max(500, int(b["price"] * 0.025))
                                 _conn.execute("UPDATE eco_custom_biz SET docs_until=?,tax_due=tax_due+?,next_police=? WHERE id=?",
@@ -1413,7 +1408,7 @@ def setup_economy(dp, db_path, owner_ids=()):
                 # Рынок колеблется раз в минуту; амплитуда ограничена.
                 assets = _conn.execute("SELECT symbol,price FROM eco_market_assets").fetchall()
                 for asset in assets:
-                    drift = random.uniform(-0.025, 0.025)
+                    drift = random.uniform(-0.0025, 0.0025)
                     new_price = max(0.01, asset["price"] * (1 + drift))
                     _conn.execute("UPDATE eco_market_assets SET price=?,updated=? WHERE symbol=?",
                                   (new_price,now,asset["symbol"]))
