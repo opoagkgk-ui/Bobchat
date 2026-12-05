@@ -791,6 +791,35 @@ def profile_text(uid, name):
 
 # ---------------------------------------------------------------- Telegram
 
+class StateDict(dict):
+    """Словарь «ждём ответ от пользователя» с таймаутом: забытый диалог не должен глотать все его сообщения."""
+    TTL = 300
+
+    def __init__(self):
+        super().__init__()
+        self._t = {}
+
+    def __setitem__(self, k, v):
+        self._t[k] = time.monotonic()
+        super().__setitem__(k, v)
+
+    def _alive(self, k):
+        if k in self._t and time.monotonic() - self._t[k] > self.TTL:
+            super().pop(k, None)
+            self._t.pop(k, None)
+        return dict.__contains__(self, k)
+
+    def __contains__(self, k):
+        return self._alive(k)
+
+    def get(self, k, default=None):
+        return dict.get(self, k, default) if self._alive(k) else default
+
+    def pop(self, k, *a):
+        self._t.pop(k, None)
+        return super().pop(k, *a)
+
+
 def setup_economy(dp, db_path, owner_ids=()):
     from aiogram.exceptions import TelegramBadRequest
     from aiogram.filters import Command, CommandObject
@@ -1132,7 +1161,7 @@ def setup_economy(dp, db_path, owner_ids=()):
         reason = str(data.get("reason", "Оценка по типу, спросу и экономике района."))[:180]
         return kind, not legal, price, income, reason
 
-    biz_creation = {}
+    biz_creation = StateDict()
 
     @dp.message(Command("bizcreate"))
     async def life_biz_create(message: Message, command: CommandObject):
@@ -1293,7 +1322,7 @@ def setup_economy(dp, db_path, owner_ids=()):
         ]])
         await message.reply(text, reply_markup=keyboard)
 
-    coin_creation = {}
+    coin_creation = StateDict()
 
     @dp.callback_query(F.data.startswith("coin_create:"))
     async def coin_create_cb(call: CallbackQuery):
@@ -3437,7 +3466,7 @@ async def music_callback(call: CallbackQuery):
 
 # ---------- Приветствия, антифлуд, триггеры и ИИ по ответу ----------
 
-INVEST_PENDING = {}
+INVEST_PENDING = StateDict()
 
 
 setup_economy(dp, MEMORY_DB, OWNER_IDS)
@@ -3597,7 +3626,19 @@ async def welcome_new_members(message: Message):
 
 @dp.message(F.text)
 async def text_router(message: Message):
-    if not message.from_user or message.from_user.is_bot:
+    if not message.from_user:
+        return
+    if message.from_user.id == 1087968824:   # админ, пишущий анонимно: бот видит «GroupAnonymousBot»
+        t = (message.text or "").strip()
+        if t and not t.startswith("/") and chat_settings[message.chat.id]["ai"]:
+            if t.lower().startswith("бобчат,"):
+                await run_ai(message, t.split(",", 1)[1].strip())
+            elif message.reply_to_message and message.reply_to_message.from_user:
+                me = await bot.get_me()
+                if message.reply_to_message.from_user.id == me.id:
+                    await run_ai(message, t)
+        return
+    if message.from_user.is_bot:
         return
     text = message.text.strip()
     if not text or text.startswith("/"):
