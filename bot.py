@@ -2107,7 +2107,8 @@ import sqlite3
 import threading
 
 MEMORY_DB = os.getenv("BOBCHAT_DB", "bobchat_memory.db")
-MEMORY_CONTEXT_CHARS = 7000      # сколько последних сообщений чата передаём ИИ дословно
+MEMORY_CONTEXT_CHARS = 3000
+MEMORY_WINDOW_MESSAGES = 10      # сколько последних сообщений чата видит ИИ дословно
 MEMORY_SUMMARY_EVERY = 120       # после стольких «вышедших из окна» сообщений обновляем краткую выжимку
 _mem_lock = threading.Lock()
 _mem = sqlite3.connect(MEMORY_DB, check_same_thread=False)
@@ -2133,8 +2134,8 @@ def remember(chat_id, user_id, name, text):
 def _recent_window(chat_id):
     """Последние сообщения чата, влезающие в MEMORY_CONTEXT_CHARS. Возвращает (первый id окна, строки)."""
     with _mem_lock:
-        rows = _mem.execute("SELECT id,name,text FROM messages WHERE chat_id=? ORDER BY id DESC LIMIT 600",
-                            (chat_id,)).fetchall()
+        rows = _mem.execute("SELECT id,name,text FROM messages WHERE chat_id=? ORDER BY id DESC LIMIT ?",
+                            (chat_id, MEMORY_WINDOW_MESSAGES)).fetchall()
     out, total = [], 0
     for rid, name, text in rows:
         line = f"{name}: {text}"
