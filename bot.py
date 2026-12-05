@@ -2107,7 +2107,7 @@ import sqlite3
 import threading
 
 MEMORY_DB = os.getenv("BOBCHAT_DB", "bobchat_memory.db")
-MEMORY_CONTEXT_CHARS = 14000     # сколько последних сообщений чата передаём ИИ дословно
+MEMORY_CONTEXT_CHARS = 7000      # сколько последних сообщений чата передаём ИИ дословно
 MEMORY_SUMMARY_EVERY = 120       # после стольких «вышедших из окна» сообщений обновляем краткую выжимку
 _mem_lock = threading.Lock()
 _mem = sqlite3.connect(MEMORY_DB, check_same_thread=False)
@@ -2172,28 +2172,44 @@ async def _maybe_update_summary(chat_id, window_start):
         _mem.commit()
 
 
+GROQ_FALLBACK_MODELS = [m.strip() for m in os.getenv(
+    "GROQ_FALLBACK_MODELS", "llama-3.3-70b-versatile,llama-3.1-8b-instant").split(",") if m.strip()]
+
+
+async def _groq_call(client, model, messages, temperature, max_tokens):
+    payload = {"model": model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
+    if model.startswith("openai/gpt-oss"):
+        payload["reasoning_effort"] = "low"   # меньше «размышлений»: быстрее и дешевле по лимиту токенов
+    return await client.post(f"{GROQ_BASE_URL}/chat/completions",
+                             headers={"Authorization": f"Bearer {GROQ_API_KEY}"}, json=payload)
+
+
 async def _groq(messages, temperature=0.6, max_tokens=900):
-    payload = {"model": GROQ_MODEL, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
+    """Запрос к Groq. При лимите (429) и сбоях пробуем резервные модели: у каждой модели свой лимит."""
     last_exc = None
     async with httpx.AsyncClient(timeout=60) as client:
-        for attempt in range(3):
-            response = await client.post(f"{GROQ_BASE_URL}/chat/completions",
-                                         headers={"Authorization": f"Bearer {GROQ_API_KEY}"}, json=payload)
-            if response.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+        for model in [GROQ_MODEL] + [m for m in GROQ_FALLBACK_MODELS if m != GROQ_MODEL]:
+            for attempt in range(2):
+                response = await _groq_call(client, model, messages, temperature, max_tokens)
+                if response.status_code == 200:
+                    return response.json()["choices"][0]["message"]["content"].strip()
+                log.warning("Groq %s на модели %s: %s", response.status_code, model, response.text[:300])
                 try:
-                    wait = float(response.headers.get("retry-after", "1.5"))
-                except ValueError:
-                    wait = 1.5
-                log.warning("Groq %s, повтор через %.1f с: %s", response.status_code, wait, response.text[:200])
-                await asyncio.sleep(min(max(wait, 1.0), 5.0))
-                continue
-            try:
-                response.raise_for_status()
-            except httpx.HTTPStatusError as exc:
-                log.warning("Groq ответил %s: %s", response.status_code, response.text[:300])
-                last_exc = exc
-                raise
-            return response.json()["choices"][0]["message"]["content"].strip()
+                    response.raise_for_status()
+                except httpx.HTTPStatusError as exc:
+                    last_exc = exc
+                if response.status_code in (429, 500, 502, 503, 504):
+                    try:
+                        wait = float(response.headers.get("retry-after", "1.5"))
+                    except ValueError:
+                        wait = 1.5
+                    if attempt == 0 and wait <= 3:
+                        await asyncio.sleep(max(wait, 0.5))
+                        continue
+                    break          # долго ждать нельзя: пробуем следующую модель
+                if response.status_code in (400, 404, 413, 422):
+                    break          # проблема модели или запроса: следующая модель, потом без неё
+                raise last_exc
     raise last_exc or RuntimeError("Groq: нет ответа")
 
 
